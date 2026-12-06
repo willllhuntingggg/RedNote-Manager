@@ -25,6 +25,28 @@ let showProcessedNotes = false;
 let sidepanelPort = null;
 let listRenderLimit = 200;
 let currentAppearance = 'auto';
+const fixedEmptyQuotes = {};
+let lastSyncedStackMode = null;
+let lastSyncedStackSig = '';
+let syncStackTimer = null;
+
+function syncCurrentFilterToStack() {
+  clearTimeout(syncStackTimer);
+  syncStackTimer = setTimeout(async function () {
+    if (!lastState) return;
+    const qEl = $('rn-q');
+    const query = qEl ? qEl.value.trim() : '';
+    const candList = getUnprocessedCandidates(lastState);
+    const filtered = getFilteredVisible(candList, query, activeTagFilter);
+    const hasFilter = !!(query || (activeTagFilter && activeTagFilter !== 'all'));
+    const ids = hasFilter ? filtered.map(function (n) { return n.id; }) : null;
+    await sendToTab('RN_SYNC_STACK_FILTER', {
+      keyword: query,
+      tag: activeTagFilter,
+      ids: ids,
+    });
+  }, 60);
+}
 
 /* ============================ 外观主题管理 (Light / Dark / Auto) ============================ */
 
@@ -664,6 +686,20 @@ function applyState(st) {
 
   // 渲染日志
   renderLogs(st.logs || []);
+
+  // 若叠卡浏览处于开启状态，当模式切换或筛选 pool 变化时实时同步叠卡数据源
+  if (st.stackOpen) {
+    const hasFilter = !!(currentQuery || (activeTagFilter && activeTagFilter !== 'all'));
+    const curSig = (st.mode || '') + '|' + currentQuery + '|' + activeTagFilter + '|' + (hasFilter ? visList.map(function (n) { return n.id; }).join(',') : 'ALL');
+    if (st.mode !== lastSyncedStackMode || (hasFilter && curSig !== lastSyncedStackSig)) {
+      lastSyncedStackMode = st.mode;
+      lastSyncedStackSig = curSig;
+      syncCurrentFilterToStack();
+    }
+  } else {
+    lastSyncedStackMode = null;
+    lastSyncedStackSig = '';
+  }
 }
 
 function renderTagChips(candidates) {
@@ -775,11 +811,17 @@ function renderList(candidates, visible, st, query) {
       return;
     }
     const modeName = mode === 'unlike' ? '取消点赞' : '取消收藏';
-    const tabName = mode === 'unlike' ? '赞过' : '收藏';
-    const randomQuote = (typeof RNCore !== 'undefined' && RNCore.getEmotionQuote)
-      ? RNCore.getEmotionQuote('empty', mode)
-      : '给数字生活做一次断舍离，腾出空间装下新的心动与灵感 ✨';
-    container.innerHTML = '<div class="rn-empty rn-empty-emotional">' +
+    if (!fixedEmptyQuotes[mode]) {
+      fixedEmptyQuotes[mode] = (typeof RNCore !== 'undefined' && RNCore.getEmotionQuote)
+        ? RNCore.getEmotionQuote('empty', mode)
+        : '给数字生活做一次断舍离，腾出空间装下新的心动与灵感 ✨';
+    }
+    const randomQuote = fixedEmptyQuotes[mode];
+    const existingEmpty = container.querySelector('.rn-empty-emotional');
+    if (existingEmpty && existingEmpty.dataset.mode === mode) {
+      return;
+    }
+    container.innerHTML = '<div class="rn-empty rn-empty-emotional" data-mode="' + esc(mode) + '">' +
       '<div class="rn-empty-quote-box">' +
       '  <div class="rn-empty-sparkle">' + (mode === 'unlike' ? '❤️' : '☕') + '</div>' +
       '  <div class="rn-empty-quote">' + esc(randomQuote) + '</div>' +
@@ -1227,23 +1269,6 @@ function bindEvents() {
   // 搜索筛选：本地即时响应 + 页面联动与叠卡数据完全同步
   const q = $('rn-q');
   let qTimer = null;
-  let syncStackTimer = null;
-
-  function syncCurrentFilterToStack() {
-    clearTimeout(syncStackTimer);
-    syncStackTimer = setTimeout(async function () {
-      if (!lastState) return;
-      const query = q ? q.value.trim() : '';
-      const candList = getUnprocessedCandidates(lastState);
-      const filtered = getFilteredVisible(candList, query, activeTagFilter);
-      const ids = filtered.map(function (n) { return n.id; });
-      await sendToTab('RN_SYNC_STACK_FILTER', {
-        keyword: query,
-        tag: activeTagFilter,
-        ids: ids,
-      });
-    }, 60);
-  }
 
   function doSearchLocally() {
     if (!lastState) return;
@@ -1384,7 +1409,8 @@ function bindEvents() {
       const query = $('rn-q') ? $('rn-q').value.trim() : '';
       const candList = getUnprocessedCandidates(lastState);
       const filtered = getFilteredVisible(candList, query, activeTagFilter);
-      const ids = filtered.map(function (n) { return n.id; });
+      const hasFilter = !!(query || (activeTagFilter && activeTagFilter !== 'all'));
+      const ids = hasFilter ? filtered.map(function (n) { return n.id; }) : null;
       const res = await sendToTab('RN_OPEN_STACK_VIEW', {
         keyword: query,
         tag: activeTagFilter,
@@ -1394,9 +1420,6 @@ function bindEvents() {
         alert('未检测到小红书页面或通信超时。\n请确认左侧网页已打开小红书（xiaohongshu.com）主页并刷新页面重试。');
       } else if (!res.ok) {
         alert(res.reason || '当前未检测到笔记卡片：\n请在小红书页面向下滚动浏览加载内容，或点击「读取列表」后再试。');
-      } else {
-        // 叠卡速览开启成功：侧边栏默认自动收起/关闭，为用户提供纯净全屏视野；用户可随时再次点击插件图标重新打开
-        try { window.close(); } catch (e) {}
       }
     });
   }
@@ -1801,13 +1824,7 @@ function bindEvents() {
 
   // 监听来自 content.js 的主动状态广播（保证实时性）
   chrome.runtime.onMessage.addListener(function (msg) {
-    if (!msg) return;
-    if (msg.type === 'RN_STACK_OPENED' || msg.action === 'RN_STACK_OPENED') {
-      // 页面端已开启叠卡速览模式：侧边栏默认自动收起/关闭，为用户让出全屏视野
-      try { window.close(); } catch (e) {}
-      return;
-    }
-    if (typeof msg.type !== 'string') return;
+    if (!msg || typeof msg.type !== 'string') return;
     if (msg.type === 'RN_STATE_UPDATED' && msg.state) {
       applyState(msg.state);
     } else if (msg.type === 'RN_MILESTONE_UNLOCKED' && msg.milestone) {

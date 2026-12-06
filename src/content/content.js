@@ -2136,13 +2136,8 @@
     }
     try { window.focus(); } catch (e) {}
     renderStackCard();
-
-    // 叠卡速览开启成功：广播事件通知侧边栏默认自动收起/关闭，为用户让出沉浸全屏操作视野
-    try {
-      chrome.runtime.sendMessage({ type: 'RN_STACK_OPENED', action: 'RN_STACK_OPENED' }, function () {
-        if (chrome.runtime.lastError) {}
-      });
-    } catch (e) {}
+    // 保持右侧侧边栏常驻，便于用户边筛选搜索边随叠卡联动浏览
+    broadcastState();
 
     return { ok: true, count: list.length };
   }
@@ -2171,6 +2166,7 @@
         isSponsor: true,
       });
     }
+    broadcastState();
   }
 
   function syncStackListToFilter(filterPatch) {
@@ -3367,6 +3363,7 @@
     clearPageCards();
     log('已切换到「' + C.MODES[mode].label + '」视图，显示对应已缓存笔记（' + state.candidates.length + ' 篇）', 'info');
     afterSelectionChange();
+    stackState.filter.explicitIds = null;
     if (stackState.open) syncStackListToFilter();
     refreshPageCards();
     broadcastState();
@@ -3793,6 +3790,7 @@
       mounted: state.mounted,
       running: state.running,
       scanning: !!state.scanning,
+      stackOpen: !!stackState.open,
       mode: mode,
       modeLabel: M ? M.label : '',
       candidates: state.candidates.map(formatNote),
@@ -4126,11 +4124,13 @@
     }
     if (msg.type === 'RN_SET_KEYWORD') {
       state.sidepanelConnected = true;
-      state.settings.keyword = String(msg.keyword || '').slice(0, 200);
+      const newKw = String(msg.keyword || '').slice(0, 200);
+      const kwChanged = state.settings.keyword !== newKw || stackState.filter.keyword !== newKw.trim();
+      state.settings.keyword = newKw;
       saveSettings();
       state.anchorId = null;
       afterSelectionChange();
-      if (stackState.open) syncStackListToFilter();
+      if (stackState.open && kwChanged) syncStackListToFilter({ keyword: newKw });
       sendResponse({ ok: true, state: fullPublicState() });
       return;
     }

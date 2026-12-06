@@ -3338,14 +3338,17 @@ test('情感化设计、断舍离微语录与彩蛋里程碑视觉动效系统',
   assert.strictEqual(styleJs.includes('.rn-page-milestone-overlay'), true, '页面端具备里程碑遮罩样式');
   assert.strictEqual(styleJs.includes('@keyframes rnConfettiFall'), true, '页面端具备撒花动画');
 
-  // 叠卡模式开启时侧边栏默认自动收起与叠卡自动下一个开关精简
-  assert.strictEqual(contentJs.includes('RN_STACK_OPENED'), true, '叠卡开启时向运行时广播开启事件');
-  assert.strictEqual(sidepanelJs.includes('RN_STACK_OPENED'), true, '侧边栏收到叠卡开启事件时自动收起关闭');
+  // 叠卡模式开启时保持侧边栏常驻（便于随时搜索筛选联动），并维持自动下一个开关精简
+  assert.strictEqual(contentJs.includes('RN_STACK_OPENED'), false, '开启叠卡时不再发送强制关闭侧边栏的广播');
+  assert.strictEqual(sidepanelJs.includes('window.close()'), false, '侧边栏在开启叠卡后保持打开，支持右侧筛选实时同步到叠卡');
+  assert.strictEqual(contentJs.includes('stackOpen: !!stackState.open'), true, '页面状态向侧边栏暴露 stackOpen 状态以便实时联动');
+  assert.strictEqual(sidepanelJs.includes('RN_SYNC_STACK_FILTER'), true, '侧边栏筛选搜索结果支持向叠卡实时同步');
   assert.strictEqual(contentJs.includes('autoAdvance: true'), true, '叠卡模式默认始终保持自动下一个');
   assert.strictEqual(!contentJs.includes('rn-stack-auto-toggle'), true, '叠卡操作后自动下一个开关已被精简移除');
 
-  // 3. 初始空状态共鸣设计与随机文案抽取
+  // 3. 初始空状态共鸣设计与固定随机文案（杜绝定时轮询期间不断循环刷新）
   assert.strictEqual(sidepanelJs.includes("RNCore.getEmotionQuote('empty', mode)"), true, '空状态支持随机抽取走心共鸣语录');
+  assert.strictEqual(sidepanelJs.includes('fixedEmptyQuotes'), true, '空状态语录按模式固定一次随机结果，不随状态轮询闪烁循环');
   assert.strictEqual(sidepanelCss.includes('.rn-empty.rn-empty-emotional'), true, '空状态应用共鸣卡片美学样式');
 
   // 4. 批量执行与冷却中的温情陪伴微语录轮播
