@@ -1694,6 +1694,32 @@ html[data-theme="light"] .rn-badge-reason {
   box-shadow: 0 0 8px rgba(37, 99, 235, 0.45);
 }
 
+/* 主标签编辑 */
+.rn-ai-label-editor {
+  box-sizing: border-box;
+  width: min(400px, calc(100% - 24px));
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  color: var(--text-main);
+}
+.rn-ai-label-editor::backdrop { background: var(--modal-overlay); }
+#rn-ai-label-form { display: grid; gap: 9px; }
+#rn-ai-label-form :is(h2, p) { margin: 0; overflow-wrap: anywhere; }
+#rn-ai-label-form h2 { font-size: 16px; }
+.rn-ai-label-hint { color: var(--text-muted); font-size: 11px; }
+#rn-ai-label-error { color: var(--danger); }
+.rn-ai-edit-label { cursor: pointer; font-family: inherit; }
+.rn-ai-edit-label:not(.rn-badge-tag) {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.rn-ai-edit-label:hover { text-decoration: underline; }
+
 /* 微信赞赏弹窗 */
 .rn-modal-overlay {
   position: fixed;

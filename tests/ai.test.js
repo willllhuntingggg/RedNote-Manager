@@ -124,12 +124,191 @@ test('RNAI testConnection 与 analyzeNotes 参数与密钥校验', async () => {
   assert.deepStrictEqual(resBlank, {});
 });
 
-test('RNAI DECISION_META 覆盖四个核心决策辅助属性且包含提示说明', () => {
+test('旧模型设置自动迁移，旧缓存中的默认兜底标签可重新分析', async (t) => {
+  const tag = { category: '其他', decision: '普通浏览', reason: '日常照片' };
+  const storage = {
+    'rn:ai_config': { model: 'deepseek-reasoner', apiKey: 'sk-test' },
+    'rn:ai_tags': {
+      fallback: { ...tag, reason: '' },
+      oldExpired: { ...tag, decision: '时效过期' },
+      oldAd: { ...tag, decision: '营销广告' },
+      valid: tag,
+    },
+  };
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: async keys => Object.fromEntries(keys.map(key => [key, storage[key]])),
+        set: async values => Object.assign(storage, values),
+      },
+    },
+  };
+  t.after(() => { delete globalThis.chrome; });
+
+  assert.strictEqual((await RNAI.loadConfig()).model, 'deepseek-flash');
+  assert.strictEqual(storage['rn:ai_config'].model, 'deepseek-flash');
+  assert.strictEqual(storage['rn:ai_config'].apiKey, 'sk-test');
+  const { category, ...advice } = tag;
+  assert.deepStrictEqual(await RNAI.loadSavedTags(), { valid: advice });
+  assert.deepStrictEqual(await RNAI.saveTags({ rejected: { ...tag, decision: '未知' } }), { valid: advice });
+});
+
+test('连接测试使用真实分类格式校验 HTTP 200 的响应', async (t) => {
+  const responses = ['   ', 'null', JSON.stringify({
+    items: { different_id: { label: '家常菜做法', decision: '干货保值', reason: '实用食谱' } },
+  }), JSON.stringify({
+    items: { 'rn-test-note': { label: '家常菜做法', decision: '干货保值', reason: '实用食谱' } },
+  })];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const body = JSON.parse(options.body);
+    assert.strictEqual(body.model, 'deepseek-flash');
+    assert.deepStrictEqual(body.thinking, { type: 'disabled' });
+    assert.deepStrictEqual(body.response_format, { type: 'json_object' });
+    assert.match(body.messages[1].content, /rn-test-note/);
+    const content = responses.shift();
+    return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
+  });
+
+  for (let i = 0; i < 3; i++) {
+    const result = await RNAI.testConnection({ apiKey: 'sk-test', model: 'deepseek-chat' });
+    assert.strictEqual(result.ok, false);
+    assert.match(result.error, /未返回有效的分类结果/);
+  }
+  assert.deepStrictEqual(await RNAI.testConnection({ apiKey: 'sk-test' }), { ok: true });
+});
+
+test('只接受已有单标签或待分类结果，跳过未请求的 ID 及无效字段', async (t) => {
+  const tag = { label: '旅行记录', decision: '普通浏览', reason: '日常照片' };
+  const labels = ['旅行记录'];
+  const responses = [
+    JSON.stringify({ items: {
+      valid: { ...tag, reason: '日常照片 /* 随拍 */' },
+      badLabel: { ...tag, label: '新的类别' },
+      multiple: { ...tag, label: ['旅行记录', '学习资料'] },
+      unassigned: { ...tag, label: null },
+      badDecision: { ...tag, decision: '营销推广' },
+      badReason: { ...tag, reason: false },
+      unexpectedId: tag,
+    } }),
+    '{"items":{"valid":{"label":"旅行记录","decision":"普通浏览","reason":"有"引号"的标题"},' +
+      '"missingField":{"label":null,"reason":"实用经验"},' +
+      '"truncated":{"label":null,"decision":"普通浏览","reason":"被截断"',
+  ];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const body = JSON.parse(options.body);
+    assert.strictEqual(body.model, 'deepseek-v4-pro');
+    assert.deepStrictEqual(body.thinking, { type: 'disabled' });
+    const content = responses.shift();
+    return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
+  });
+  const config = { apiKey: 'sk-test', model: 'deepseek-v4-pro' };
+
+  const first = await RNAI.analyzeNotes(config, [
+    'valid', 'badLabel', 'multiple', 'unassigned', 'badDecision', 'badReason', 'missingId',
+  ].map(id => ({ id })), null, labels);
+  assert.deepStrictEqual(Object.keys(first), ['valid', 'unassigned']);
+  assert.equal(first.unassigned.label, null);
+  assert.strictEqual(first.valid.reason, '日常照片 /* 随拍 */');
+
+  const partial = await RNAI.analyzeNotes(config, [
+    'valid', 'missingField', 'truncated',
+  ].map(id => ({ id })), null, labels);
+  assert.deepStrictEqual(Object.keys(partial), ['valid']);
+  assert.strictEqual(partial.valid.reason, '有"引号"的标题');
+});
+
+test('时效和营销标签必须由标题原文支撑', async (t) => {
+  const now = new Date(2026, 11, 21, 12);
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const cases = [
+    ['oldGuide', '2023 上海游玩攻略', '时效过期', '2023', '证据不足'],
+    ['pastMonth', '门票优惠截至2023年6月', '时效过期', '优惠截至2023年6月', '时效过期'],
+    ['pastDate', '门票优惠 2026-12-20 截止', '时效过期', '2026-12-20 截止', '时效过期'],
+    ['today', '优惠截止2026年12月21日', '时效过期', '截止2026年12月21日', '证据不足'],
+    ['future', '优惠截止2027年1月3日', '时效过期', '截止2027年1月3日', '证据不足'],
+    ['invalidDate', '优惠截止2026年2月30日', '时效过期', '截止2026年2月30日', '证据不足'],
+    ['ended', '报名已截止，等待录取通知', '时效过期', '报名已截止', '时效过期'],
+    ['question', '这个活动已结束了吗？', '时效过期', '活动已结束', '证据不足'],
+    ['review', '亲测好物推荐', '营销广告', '好物推荐', '证据不足'],
+    ['madeUp', '我的家电测评', '营销广告', '品牌合作', '证据不足'],
+    ['ad', '品牌合作｜购物节活动', '营销广告', '品牌合作', '营销广告'],
+    ['negatedAd', '本篇非品牌合作，自费测评', '营销广告', '品牌合作', '证据不足'],
+    ['unknown', '记录一下', '证据不足', '', '证据不足'],
+  ];
+  const items = {};
+  for (const [id, , decision, evidence] of cases) {
+    items[id] = { label: null, decision, evidence, reason: '判断理由' };
+  }
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const body = JSON.parse(options.body);
+    assert.match(body.messages[1].content, /判定日期（本地）：2026-12-21/);
+    assert.match(body.messages[0].content, /证据不足/);
+    const content = JSON.stringify({ items });
+    return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
+  });
+
+  const tags = await RNAI.analyzeNotes({ apiKey: 'sk-test' }, cases.map(([id, title]) => ({ id, title })), null, []);
+  for (const [id, , , evidence, expectedDecision] of cases) {
+    assert.strictEqual(tags[id].decision, expectedDecision, id);
+    assert.strictEqual(tags[id].evidence, expectedDecision === '证据不足' ? undefined : evidence, id);
+  }
+});
+
+test('首次按收藏生成标签，后续复用标签，并只为成组的待分类笔记补标签', async (t) => {
+  const data = {};
+  globalThis.chrome = { storage: { local: {
+    get: async keys => Object.fromEntries(keys.map(key => [key, structuredClone(data[key])])),
+    set: async values => Object.assign(data, structuredClone(values)),
+  } } };
+  t.after(() => { delete globalThis.chrome; });
+  const cfg = { apiKey: 'sk-test', model: 'deepseek-flash' };
+  const first = [{ title: '亲子露营路线' }, { title: '带娃逛展场馆预约' }];
+  const extra = [{ title: '求职简历体检' }, { title: '面试题复盘' }, { title: '应届面试练习' }];
+  const responses = [
+    { labels: [{ name: '亲子出游', notes: [0, 1] }, { name: '待分类', notes: [0] }] },
+    { labels: [{ name: '面试准备', notes: [0, 1, 2] }, { name: '装修记录', notes: [0, 0, 1] }] },
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const input = JSON.parse(JSON.parse(options.body).messages[1].content);
+    assert.deepEqual(input.notes.map(note => note.title), responses.length === 2 ? first.map(n => n.title) : extra.map(n => n.title));
+    const content = JSON.stringify(responses.shift());
+    return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
+  });
+  assert.deepEqual(await RNAI.prepareLabels(cfg, first, []), ['亲子出游']);
+  assert.deepEqual(await RNAI.prepareLabels(cfg, first, extra.slice(0, 2)), ['亲子出游']);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(await RNAI.prepareLabels(cfg, first, extra), ['亲子出游', '面试准备']);
+});
+
+test('手动换标签保留建议，后续 AI 分析保留手动选择', async (t) => {
+  const data = {};
+  globalThis.chrome = { storage: { local: {
+    get: async keys => Object.fromEntries(keys.map(key => [key, structuredClone(data[key])])),
+    set: async values => Object.assign(data, structuredClone(values)),
+  } } };
+  t.after(() => { delete globalThis.chrome; });
+  const initial = { label: '亲子出游', decision: '干货保值', reason: '可复用路线' };
+  await RNAI.saveTags({ first: initial });
+  const edited = await RNAI.saveManualLabel('first', '  周末活动  ');
+  assert.equal(edited.first.label, '周末活动');
+  assert.equal(edited.first.reason, initial.reason);
+  assert.equal(C.matchesAiLabel(edited.first, 'label:周末活动'), true);
+  assert.equal(C.matchesAiLabel(edited.first, 'label:干货保值'), false);
+  await assert.rejects(RNAI.saveManualLabel('first', '标签一、标签二'), /一个/);
+  const saved = await RNAI.saveTags({ first: initial });
+  assert.equal(saved.first.label, '周末活动');
+  assert.deepEqual(await RNAI.loadLabels(), ['周末活动']);
+  const cleared = await RNAI.saveManualLabel('first', '');
+  assert.equal(C.matchesAiLabel(cleared.first, 'unlabeled'), true);
+});
+
+test('RNAI DECISION_META 包含清理标签和证据不足状态', () => {
   const meta = RNAI.DECISION_META;
   assert.ok(meta['时效过期']);
   assert.ok(meta['营销广告']);
   assert.ok(meta['干货保值']);
   assert.ok(meta['普通浏览']);
+  assert.ok(meta['证据不足']);
 
   assert.strictEqual(meta['时效过期'].type, 'warn');
   assert.strictEqual(meta['干货保值'].type, 'safe');
@@ -145,11 +324,11 @@ test('AI 标签与关键词联合过滤及筛选命中逻辑', () => {
   ];
 
   const mockAiTags = {
-    note_1: { category: '旅游出行', decision: '时效过期', reason: '2023年限时优惠已过期' },
-    note_2: { category: '学习干货', decision: '干货保值', reason: '系统性技术教程' },
-    note_3: { category: '美妆穿搭', decision: '营销广告', reason: '产品推广软广' },
-    note_4: { category: '生活家居', decision: '普通浏览', reason: '日常分享记录' },
-    note_5: { category: '学习干货', decision: '时效过期', reason: '考研资料已截止' },
+    note_1: { label: '出游路线', decision: '时效过期' },
+    note_2: { label: '学习资料', decision: '干货保值' },
+    note_3: { label: '购物参考', decision: '营销广告' },
+    note_4: { label: null, decision: '普通浏览' },
+    note_5: { label: '学习资料', decision: '时效过期' },
   };
 
   function filterVisible(candidates, query, tagFilter) {
@@ -159,11 +338,7 @@ test('AI 标签与关键词联合过滤及筛选命中逻辑', () => {
       list = list.filter((n) => C.matchKeywords(n, terms));
     }
     if (tagFilter && tagFilter !== 'all') {
-      list = list.filter((n) => {
-        const info = mockAiTags[n.id];
-        if (!info) return false;
-        return info.decision === tagFilter || info.category === tagFilter;
-      });
+      list = list.filter(n => C.matchesAiLabel(mockAiTags[n.id], tagFilter));
     }
     return list;
   }
@@ -171,22 +346,10 @@ test('AI 标签与关键词联合过滤及筛选命中逻辑', () => {
   // 1. 无标签无关键词：返回全部 5 篇
   assert.strictEqual(filterVisible(mockCandidates, '', 'all').length, 5);
 
-  // 2. 筛选决策标签「时效过期」：命中 note_1 与 note_5
-  const expired = filterVisible(mockCandidates, '', '时效过期');
-  assert.strictEqual(expired.length, 2);
-  assert.deepStrictEqual(expired.map(n => n.id), ['note_1', 'note_5']);
-
-  // 3. 筛选决策标签「干货保值」：命中 note_2
-  const useful = filterVisible(mockCandidates, '', '干货保值');
-  assert.strictEqual(useful.length, 1);
-  assert.strictEqual(useful[0].id, 'note_2');
-
-  // 4. 筛选分类「学习干货」：命中 note_2 与 note_5
-  const study = filterVisible(mockCandidates, '', '学习干货');
-  assert.strictEqual(study.length, 2);
-
-  // 5. 联合过滤：分类「学习干货」 + 关键词「限时」：精准命中 note_5
-  const combined = filterVisible(mockCandidates, '限时', '学习干货');
+  assert.equal(filterVisible(mockCandidates, '', 'label:时效过期').length, 0);
+  assert.deepEqual(filterVisible(mockCandidates, '', 'unlabeled').map(n => n.id), ['note_4']);
+  assert.deepEqual(filterVisible(mockCandidates, '', 'label:学习资料').map(n => n.id), ['note_2', 'note_5']);
+  const combined = filterVisible(mockCandidates, '限时', 'label:学习资料');
   assert.strictEqual(combined.length, 1);
   assert.strictEqual(combined[0].id, 'note_5');
 });

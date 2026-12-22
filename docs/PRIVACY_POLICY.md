@@ -6,9 +6,9 @@ RedNote Manager ("the Extension") is committed to protecting your privacy. This 
 
 ## 1. Data Collection and Usage
 - **No Personal Data Collected:** The Extension does NOT collect, transmit, or sell your personal identification, login credentials, passwords, or personal browsing history to any developer or third-party server.
-- **Local Browser Storage:** The Extension uses your browser's local storage (`chrome.storage.local`) exclusively to save your user preferences (speed, cooldown, custom keywords) and a record of processed note IDs so that completed actions can be undoable and not repeated. This data never leaves your device.
+- **Local Browser Storage:** The Extension stores preferences, processed note IDs, AI classifications, and the label list in `chrome.storage.local` on your device.
 - **Direct Communication with Xiaohongshu:** Operations such as reading note cards and uncollecting/unliking are performed directly between your browser and Xiaohongshu servers (`xiaohongshu.com` / `rednote.com`) using your existing browser session. No middleman server is used.
-- **Optional AI Categorization (DeepSeek):** If you choose to enable the AI classification feature, your API key and selected note titles are sent directly from your browser to the DeepSeek API (`api.deepseek.com`) to generate content categories and decision recommendations. The Extension author does not have access to your API key or the content sent.
+- **Optional AI Categorization (DeepSeek):** When you run AI classification, the extension sends your API key and a sample of note titles directly to DeepSeek (`api.deepseek.com`) to generate labels. Classification requests include note IDs, titles, authors, and existing label names so the model can reuse them and provide cleanup suggestions. The Extension author does not have access to your API key or the content sent.
 
 ## 2. Permissions Justification
 - `storage`: Used to save settings, preferences, and processed note IDs locally on your computer.

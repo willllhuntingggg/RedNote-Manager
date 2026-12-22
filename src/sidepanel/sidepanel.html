@@ -144,18 +144,18 @@
           <div class="rn-field">
             <label>模型选择</label>
             <select class="rn-select rn-grow" id="rn-ai-model">
-              <option value="deepseek-chat">deepseek-chat (推荐·极速省流)</option>
-              <option value="deepseek-reasoner">deepseek-reasoner (深度推理 R1)</option>
+              <option value="deepseek-flash">DeepSeek Flash（推荐）</option>
+              <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
             </select>
           </div>
           <div class="rn-row rn-settings-actions">
-            <button class="rn-btn rn-mini" id="rn-ai-test" type="button" title="向 DeepSeek 发送测试探测包验证 API Key">测试连接</button>
+            <button class="rn-btn rn-mini" id="rn-ai-test" type="button" title="用一条示例笔记验证连接和分类结果">测试连接</button>
             <button class="rn-btn rn-mini" id="rn-ai-save" type="button">保存密钥</button>
-            <button class="rn-btn rn-mini" id="rn-ai-clear" type="button" title="清空本地已分析的标签缓存">清空标签缓存</button>
+            <button class="rn-btn rn-mini" id="rn-ai-clear" type="button" title="清空主标签、手动修改和清理建议">清空标签</button>
           </div>
           <div class="rn-note rn-ai-note">
             输入密钥后自动静默保存，直接请求 DeepSeek 官方接口。<br>
-            💡 提示：官方密钥以 sk- 开头；若提示 401 认证失败，请确认账户包含可用充值额度。<a href="https://platform.deepseek.com/api_keys" target="_blank" class="rn-link">获取 DeepSeek Key ↗</a>
+            401 表示密钥认证失败，402 表示余额不足。<a href="https://platform.deepseek.com/api_keys" target="_blank" class="rn-link">获取 DeepSeek Key ↗</a>
           </div>
         </div>
 
@@ -219,6 +219,21 @@
         </div>
       </div>
     </div>
+
+    <dialog class="rn-ai-label-editor" id="rn-ai-label-editor" aria-labelledby="rn-ai-label-title">
+      <form id="rn-ai-label-form">
+        <h2 id="rn-ai-label-title">编辑主标签</h2>
+        <input class="rn-input" id="rn-ai-label-input" aria-label="主标签" list="rn-ai-label-options" maxlength="24"
+          placeholder="选择已有标签或输入新标签" autocomplete="off" autofocus>
+        <datalist id="rn-ai-label-options"></datalist>
+        <p class="rn-ai-label-hint">留空可移入待分类</p>
+        <p id="rn-ai-label-error" role="alert" hidden></p>
+        <div class="rn-row">
+          <button class="rn-btn rn-primary rn-mini" id="rn-ai-label-save" type="submit">保存</button>
+          <button class="rn-btn rn-mini" id="rn-ai-label-cancel" type="button">取消</button>
+        </div>
+      </form>
+    </dialog>
 
     <!-- 微信赞赏弹窗 -->
     <div class="rn-modal-overlay" id="rn-sponsor-modal" hidden>

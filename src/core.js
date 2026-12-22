@@ -630,8 +630,49 @@
     return text;
   }
 
+  const AI_DECISION_META = Object.freeze({
+    '时效过期': { label: '⚠️ 时效过期', type: 'warn', desc: '标题明确显示活动已结束或截止日期已过' },
+    '营销广告': { label: '📢 营销推广', type: 'danger', desc: '标题有明确的商业合作或购买引导' },
+    '干货保值': { label: '💡 干货保值', type: 'safe', desc: '高质量教程、工具资料、长期实用指南，建议保留' },
+    '普通浏览': { label: '☕ 普通浏览', type: 'normal', desc: '日常随笔、分享记录等' },
+    '证据不足': { label: '证据不足', type: 'normal', desc: '标题信息不足，建议查看原笔记' },
+  });
+
+  function normalizeAiLabel(value) {
+    if (typeof value !== 'string') return '';
+    const label = value.normalize('NFKC').trim();
+    if (!label || label.length > 24 || /[,、\/|;\u0000-\u001f]/.test(label)
+      || ['all', '全部', '待分类', '未分类', '其他', '营销推广'].includes(label.toLowerCase())
+      || Object.hasOwn(AI_DECISION_META, label)) return '';
+    return label;
+  }
+
+  function hasAiAdvice(tag) {
+    if (!tag || !Object.hasOwn(AI_DECISION_META, tag.decision)
+      || typeof tag.reason !== 'string' || !tag.reason.trim()) return false;
+    return (tag.decision !== '时效过期' && tag.decision !== '营销广告')
+      || (typeof tag.evidence === 'string' && !!tag.evidence.trim());
+  }
+
+  function isValidAiTag(tag) {
+    if (!tag) return false;
+    if (!Object.hasOwn(tag, 'label')) return hasAiAdvice(tag);
+    return (tag.label === null || !!normalizeAiLabel(tag.label)) && (tag.manual === true || hasAiAdvice(tag));
+  }
+
+  function matchesAiLabel(tag, filter) {
+    const label = normalizeAiLabel(tag?.label);
+    if (filter === 'unlabeled') return !label;
+    return !!label && filter === 'label:' + label;
+  }
+
   return {
     MODES: MODES,
+    AI_DECISION_META: AI_DECISION_META,
+    normalizeAiLabel: normalizeAiLabel,
+    hasAiAdvice: hasAiAdvice,
+    isValidAiTag: isValidAiTag,
+    matchesAiLabel: matchesAiLabel,
     DEFAULTS: DEFAULTS,
     LIMITS: LIMITS,
     buildWrite: buildWrite,

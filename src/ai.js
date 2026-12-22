@@ -4,49 +4,48 @@
  * 职责：
  *   - 提供 DeepSeek API 客户端，支持自定义 API Key、模型与 Base URL
  *   - 批量对小红书笔记标题与信息进行语义分析，归纳为「主题分类」与「决策辅助属性」
- *   - 决策辅助标签：时效过期 / 营销广告 / 干货保值 / 普通浏览
+ *   - 决策辅助标签：时效过期 / 营销广告 / 干货保值 / 普通浏览 / 证据不足
  *   - 本地持久化缓存标签，避免重复请求扣费
  */
 (function () {
   'use strict';
 
+  const C = typeof module !== 'undefined' && module.exports ? require('./core.js') : globalThis.RNCore;
   const DEFAULT_CONFIG = {
     baseUrl: 'https://api.deepseek.com',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     apiKey: '',
   };
 
   const STORAGE_KEY_CONFIG = 'rn:ai_config';
   const STORAGE_KEY_TAGS = 'rn:ai_tags';
-
-  const DECISION_META = {
-    '时效过期': { label: '⚠️ 时效过期', type: 'warn', desc: '限时促销、活动优惠等已失效内容，建议优先清理' },
-    '营销广告': { label: '📢 营销推广', type: 'danger', desc: '软广营销、带货推销内容' },
-    '干货保值': { label: '💡 干货保值', type: 'safe', desc: '高质量教程、工具资料、长期实用指南，建议保留' },
-    '普通浏览': { label: '☕ 普通浏览', type: 'normal', desc: '日常随笔、分享记录等' },
-  };
+  const STORAGE_KEY_LABELS = 'rn:ai_label_pool';
+  let storageQueue = Promise.resolve();
 
   const SYSTEM_PROMPT = [
     '你是一个专业的小红书笔记分类与清理决策专家。',
     '用户会提供一组小红书笔记的 ID、标题及博主。请根据笔记信息，输出严格合法的 JSON 对象，不要输出任何非 JSON 字符。',
     '',
     '【分析维度】：',
-    '1. category（主题分类）：从以下标准大类中选择最匹配的一个（如果都不匹配可高度概括）：',
-    '   学习干货、美食探店、美妆穿搭、数码科技、影视娱乐、生活家居、旅游出行、职场提升、健康运动、其他。',
-    '2. decision（辅助清理决策，四选一）：',
-    '   - "时效过期"：针对往期活动打卡、限时优惠券、往年攻略、已截止招聘/比赛等现已无时效价值的内容；',
-    '   - "营销广告"：明显的产品软广推销、通告种草、商业广告；',
+    '1. label（主标签）：按笔记的主要用途，从用户标签列表中原样选一个。标题太模糊或没有合适的标签时返回 null。禁止新增、拼接多个标签或用清理建议作为标签。',
+    '2. decision（辅助清理决策，五选一）：',
+    '   - "时效过期"：标题明确说明活动已结束、已失效，或标题写明的截止日期早于判定日期。旧年份、限时字样、未来日期、数据统计日期和攻略版本都不足以证明过期；',
+    '   - "营销广告"：标题明确写明商业合作、广告投放、购买链接或购买引导。种草、测评、产品名称、好物推荐或博主名称都不足以证明广告；',
     '   - "干货保值"：教程指南、工具代码、实用食谱、高价值知识等值得长期收藏的内容；',
-    '   - "普通浏览"：日常随笔、风景晒图、生活记录等。',
-    '3. reason（简要理由）：12字以内精炼说明原因（如："2023年限时探店已过期"、"实用Python教程"）。',
+    '   - "普通浏览"：标题确实体现日常随笔、风景晒图、生活记录等；',
+    '   - "证据不足"：标题过短、含糊，或疑似过期、营销但缺少明确证据。',
+    '3. reason（简要理由）：12字以内说明原因，不推断标题之外的事实。',
+    '4. evidence（标题依据）：时效过期和营销广告必须原样摘录标题中能支持结论的连续文字。截止日期需连同截止用语一起摘录。其他标签填空字符串。',
+    '例：「2023上海游玩攻略」的年份只用于识别攻略版本。「门票优惠截至2023年6月」在该月结束后可判为过期。',
     '',
     '【输出 JSON 结构】：',
     '{',
     '  "items": {',
     '    "<note_id>": {',
-    '      "category": "学习干货",',
+    '      "label": null,',
     '      "decision": "干货保值",',
-    '      "reason": "系统化实用教程"',
+    '      "reason": "系统化实用教程",',
+    '      "evidence": ""',
     '    }',
     '  }',
     '}',
@@ -125,6 +124,10 @@
    *    确保即使个别记录含有未转义半角引号等语法残损，其余有效笔记全部正常完成打标，绝不抛出语法崩溃中断
    */
   function parseAiJsonSafely(raw, batchIds) {
+    try {
+      return JSON.parse(raw);
+    } catch (e) {}
+
     const cleaned = cleanJsonText(raw);
 
     // 第 1 级尝试：标准清洗解析
@@ -143,29 +146,33 @@
     }
 
     // 第 3 级尝试：正则语义逐条提取兜底引擎
-    const items = {};
+    const items = Object.create(null);
     const ids = Array.isArray(batchIds) && batchIds.length > 0 ? batchIds : [];
 
     for (let k = 0; k < ids.length; k++) {
       const id = String(ids[k]);
       const escapedId = id.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
-      const blockRegex = new RegExp('["\']?' + escapedId + '["\']?\\s*:\\s*\\{([\\s\\S]*?)(?:\\}\\s*[,}]|(?=["\']?[a-zA-Z0-9_-]+["\']?\\s*:\\s*\\{)|$)', 'i');
+      const blockRegex = new RegExp('(?:^|[,{])\\s*["\']?' + escapedId + '["\']?\\s*:\\s*\\{([^{}]*)\\}');
       const blockMatch = cleaned.match(blockRegex);
       if (blockMatch) {
         const body = blockMatch[1];
         const catM = body.match(/["']category["']\s*:\s*["']([^"']+)["']/i);
+        const labelM = body.match(/["']label["']\s*:\s*(?:"([^"]+)"|'([^']+)'|(null)(?=\s*[,}]|\s*$))/);
         const decM = body.match(/["']decision["']\s*:\s*["']([^"']+)["']/i);
+        const evidenceM = body.match(/["']evidence["']\s*:\s*["']([^"']*)["']/i);
         const reaM = body.match(/["']reason["']\s*:\s*["']([\s\S]*?)["'](?=\s*[,}\n]|$)/i)
           || body.match(/["']reason["']\s*:\s*["']([^"'\r\n]+)/i);
         items[id] = {
-          category: catM ? catM[1].trim() : '其他',
-          decision: decM ? decM[1].trim() : '普通浏览',
+          category: catM ? catM[1].trim() : '',
+          ...(labelM ? { label: labelM[3] ? null : (labelM[1] || labelM[2]).trim() } : {}),
+          decision: decM ? decM[1].trim() : '',
           reason: reaM ? reaM[1].trim() : '',
+          evidence: evidenceM ? evidenceM[1].trim() : '',
         };
       }
     }
 
-    if (Object.keys(items).length > 0) {
+    if (ids.length > 0) {
       return { items: items };
     }
 
@@ -179,8 +186,8 @@
       const decM = gBody.match(/["']decision["']\s*:\s*["']([^"']+)["']/i);
       const reaM = gBody.match(/["']reason["']\s*:\s*["']([^"']+)["']/i);
       items[gId] = {
-        category: catM ? catM[1].trim() : '其他',
-        decision: decM ? decM[1].trim() : '普通浏览',
+        category: catM ? catM[1].trim() : '',
+        decision: decM ? decM[1].trim() : '',
         reason: reaM ? reaM[1].trim() : '',
       };
     }
@@ -188,8 +195,190 @@
     return { items: items };
   }
 
+  function resolveModel(model) {
+    if (!model || model === 'deepseek-chat' || model === 'deepseek-reasoner') {
+      return DEFAULT_CONFIG.model;
+    }
+    return model;
+  }
+
+  function buildJsonRequest(model, messages, maxTokens) {
+    const body = {
+      model,
+      messages,
+      max_tokens: maxTokens,
+    };
+    if (model === 'deepseek-flash' || model === 'deepseek-v4-pro') {
+      body.thinking = { type: 'disabled' };
+      body.response_format = { type: 'json_object' };
+    } else if (!model.includes('reasoner')) {
+      body.response_format = { type: 'json_object' };
+      body.temperature = 0.2;
+    }
+    return body;
+  }
+
+  function buildClassificationRequest(model, batch, maxTokens, today, labels) {
+    return buildJsonRequest(model, [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: '判定日期（本地）：' + today + '。用户标签：' + JSON.stringify(labels) +
+        '。请分析以下 ' + batch.length + ' 篇小红书笔记：\n' + JSON.stringify(batch) },
+    ], maxTokens);
+  }
+
+  function findLabel(labels, value) {
+    const name = C.normalizeAiLabel(value).toLowerCase();
+    if (name) return labels.find(label => label.toLowerCase() === name);
+  }
+
+  function mergeLabels(labels, additions) {
+    const merged = [...labels];
+    for (const value of additions) {
+      const label = C.normalizeAiLabel(value);
+      if (label && !findLabel(merged, label)) merged.push(label);
+    }
+    return merged;
+  }
+
+  function withTagLock(task) {
+    if (globalThis.navigator?.locks) return navigator.locks.request(STORAGE_KEY_TAGS, task);
+    const next = storageQueue.then(task);
+    storageQueue = next.catch(() => {});
+    return next;
+  }
+
+  async function loadLabels() {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return [];
+    const stored = await chrome.storage.local.get([STORAGE_KEY_LABELS]);
+    const labels = stored[STORAGE_KEY_LABELS];
+    return Array.isArray(labels) ? mergeLabels([], labels) : [];
+  }
+
+  async function prepareLabels(cfg, notes, uncategorized) {
+    const existing = await loadLabels();
+    const candidates = (existing.length ? uncategorized : notes).filter(note => note.title?.trim());
+    const minSupport = existing.length ? 3 : 1;
+    if (candidates.length < minSupport) return existing;
+
+    // 均匀采样，避免标签只涵盖列表开头的收藏。
+    const count = Math.min(120, candidates.length);
+    const sample = Array.from({ length: count }, (_, index) => ({
+      index,
+      title: candidates[Math.floor(index * candidates.length / count)].title.slice(0, 60),
+    }));
+    const prompt = [
+      '根据收藏笔记标题归纳主要用途标签，标签要便于用户以后重新找到同一类笔记。',
+      '使用简短、具体的名称，例如「周末出游」或「面试准备」。这些仅为示例。合并近义用途，每篇只为一个标签提供依据。',
+      '复用已有标签，只提出已有标签无法覆盖的新用途。跳过模糊标题。禁止使用过期、广告、干货保值等清理决策作为标签。',
+      '输出 JSON {"labels":[{"name":"用途名","notes":[0,1]}]}。notes 是支持该标签的样本 index，每个标签至少需要指定数量的不同样本。没有建议时返回空数组。',
+    ].join('\n');
+    const body = buildJsonRequest(resolveModel(cfg.model), [
+      { role: 'system', content: prompt },
+      { role: 'user', content: JSON.stringify({ existing, minSupport, notes: sample }) },
+    ], 2048);
+    const endpoint = (cfg.baseUrl || DEFAULT_CONFIG.baseUrl).replace(/\/+$/, '') + '/chat/completions';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35000);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cleanApiKey(cfg.apiKey) },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error('生成主标签失败（HTTP ' + res.status + '）');
+      const data = await res.json();
+      const parsed = parseAiJsonSafely(data?.choices?.[0]?.message?.content);
+      if (!Array.isArray(parsed?.labels)) throw new Error('未收到有效的主标签列表，请重试');
+      const proposed = parsed.labels.filter(item => {
+        const refs = Array.isArray(item?.notes) ? item.notes : [];
+        return new Set(refs.filter(index => Number.isInteger(index) && index >= 0 && index < count)).size >= minSupport;
+      }).map(item => item.name);
+      const additions = mergeLabels(existing, proposed).slice(existing.length, existing.length + (existing.length ? 4 : 12));
+      if (!additions.length) return existing;
+      if (typeof chrome === 'undefined' || !chrome.storage?.local) return mergeLabels(existing, additions);
+      return withTagLock(async () => {
+        const labels = mergeLabels(await loadLabels(), additions);
+        await chrome.storage.local.set({ [STORAGE_KEY_LABELS]: labels });
+        return labels;
+      });
+    } catch (error) {
+      if (error.name === 'AbortError') throw new Error('生成主标签超时，请重试');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function localDateText(date) {
+    return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+      .map(part => String(part).padStart(2, '0')).join('-');
+  }
+
+  function hasExpiredTitleEvidence(evidence, today) {
+    if (/(?:已过期|已失效|已截止|已结束)/.test(evidence)) return true;
+
+    const beforeDate = /(?:截止(?:日期|时间)?(?:到|至|为)?|有效期?至|(?:优惠券?|活动|报名|领取|兑换)截至)\s*[:：]?\s*$/;
+    const afterDate = /^\s*(?:截止|到期|失效|结束)/;
+    const dates = /(\d{4})(?:年\s*(\d{1,2})月(?:\s*(\d{1,2})[日号])?|[-/](\d{1,2})[-/](\d{1,2}))(?!\d)/g;
+    for (const match of evidence.matchAll(dates)) {
+      const before = evidence.slice(0, match.index);
+      const after = evidence.slice(match.index + match[0].length);
+      if (!beforeDate.test(before) && !afterDate.test(after)) continue;
+
+      const year = Number(match[1]);
+      const month = Number(match[2] || match[4]);
+      const monthEnd = new Date(year, month, 0).getDate();
+      const day = Number(match[3] || match[5] || monthEnd);
+      if (year < 1000 || month < 1 || month > 12 || day < 1 || day > monthEnd) continue;
+      if (localDateText(new Date(year, month - 1, day)) < today) return true;
+    }
+    return false;
+  }
+
+  function verifyTitleEvidence(tag, item, title, today) {
+    const expired = tag.decision === '时效过期';
+    if (!expired && tag.decision !== '营销广告') return;
+
+    const evidence = typeof item?.evidence === 'string' ? item.evidence.trim() : '';
+    const explicit = expired
+      ? !/(?:是否|会不会|如果|假如|并非|[吗嘛]$|[?？])/.test(title) && hasExpiredTitleEvidence(evidence, today)
+      : !/(?:不是|并非|非|无)(?:广告|商业合作|品牌合作|赞助)/.test(title)
+        && /(?:商业合作|品牌合作|品牌赞助|赞助内容|付费推广|广告合作|广告投放|购买链接|点击.{0,6}(?:购买|下单)|私信.{0,6}(?:购买|下单)|下单(?:链接|返现)|推广佣金)/.test(evidence);
+    if (explicit && title.includes(evidence)) {
+      tag.evidence = evidence;
+    } else {
+      tag.decision = '证据不足';
+      tag.reason = expired ? '标题缺少明确过期依据' : '标题缺少明确营销依据';
+    }
+  }
+
+  function readClassificationResults(data, batch, today, labels) {
+    const parsed = parseAiJsonSafely(data?.choices?.[0]?.message?.content, batch.map(note => note.id));
+    const items = parsed?.items ?? parsed;
+    const byId = Array.isArray(items)
+      ? Object.fromEntries(items.filter(item => typeof item?.id === 'string' || typeof item?.id === 'number')
+        .map(item => [String(item.id), item]))
+      : items;
+    const results = new Map();
+    for (const { id, title } of batch) {
+      if (!byId || !Object.hasOwn(byId, id)) continue;
+      const item = byId[id];
+      const label = item?.label === null ? null : findLabel(labels, item?.label);
+      if (label === undefined) continue;
+      const tag = {
+        label,
+        decision: typeof item?.decision === 'string' ? item.decision.trim() : '',
+        reason: typeof item?.reason === 'string' ? item.reason.trim() : '',
+      };
+      if (tag.reason) verifyTitleEvidence(tag, item, title, today);
+      if (C.isValidAiTag(tag)) results.set(id, tag);
+    }
+    return Object.fromEntries(results);
+  }
+
   /**
-   * 测试 DeepSeek API Key 连通性
+   * 使用一条示例笔记验证 DeepSeek 连接及分类响应
    */
   async function testConnection(cfg) {
     const config = Object.assign({}, DEFAULT_CONFIG, cfg || {});
@@ -202,19 +391,10 @@
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
 
-    const model = config.model || DEFAULT_CONFIG.model;
-    const isReasoner = model.includes('reasoner');
-
-    const reqBody = {
-      model: model,
-      messages: [
-        { role: 'user', content: 'Hi, please reply with JSON: {"status":"ok"}' },
-      ],
-      max_tokens: 20,
-    };
-    if (!isReasoner) {
-      reqBody.response_format = { type: 'json_object' };
-    }
+    const probe = { id: 'rn-test-note', title: '番茄炒蛋做法', author: '示例博主' };
+    const labels = ['家常菜做法'];
+    const today = localDateText(new Date());
+    const reqBody = buildClassificationRequest(resolveModel(config.model), [probe], 128, today, labels);
 
     try {
       const res = await fetch(endpoint, {
@@ -226,8 +406,6 @@
         body: JSON.stringify(reqBody),
         signal: controller.signal,
       });
-
-      clearTimeout(timer);
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
@@ -260,11 +438,16 @@
         return { ok: false, error: errMsg };
       }
 
+      const tags = readClassificationResults(await res.json(), [probe], today, labels);
+      if (!Object.hasOwn(tags, probe.id)) {
+        return { ok: false, error: 'DeepSeek 已响应，但未返回有效的分类结果，请重试或检查模型设置' };
+      }
       return { ok: true };
     } catch (e) {
-      clearTimeout(timer);
       if (e.name === 'AbortError') return { ok: false, error: '连接超时（12秒未响应）' };
       return { ok: false, error: (e && e.message) || String(e) };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -274,7 +457,7 @@
    * @param {Array} notes - 待分析笔记列表 [{ id, title, author }]
    * @param {Function} onProgress - 进度回调 (done, total)
    */
-  async function analyzeNotes(cfg, notes, onProgress) {
+  async function analyzeNotes(cfg, notes, onProgress, labels) {
     const config = Object.assign({}, DEFAULT_CONFIG, cfg || {});
     const apiKey = cleanApiKey(config.apiKey);
     if (!apiKey) {
@@ -287,12 +470,13 @@
 
     const endpoint = (config.baseUrl || DEFAULT_CONFIG.baseUrl).replace(/\/+$/, '') + '/chat/completions';
     const BATCH_SIZE = 20;
-    const allResults = {};
+    const allResults = new Map();
     const total = notes.length;
     let completed = 0;
 
-    const model = config.model || DEFAULT_CONFIG.model;
-    const isReasoner = model.includes('reasoner');
+    const model = resolveModel(config.model);
+    const today = localDateText(new Date());
+    const allowedLabels = labels ?? await prepareLabels(cfg, notes, []);
 
     for (let i = 0; i < notes.length; i += BATCH_SIZE) {
       const batch = notes.slice(i, i + BATCH_SIZE).map(n => ({
@@ -301,17 +485,7 @@
         author: (n.author || '').slice(0, 30),
       }));
 
-      const reqBody = {
-        model: model,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: '请分析以下 ' + batch.length + ' 篇小红书笔记：\n' + JSON.stringify(batch) },
-        ],
-      };
-      if (!isReasoner) {
-        reqBody.response_format = { type: 'json_object' };
-        reqBody.temperature = 0.2;
-      }
+      const reqBody = buildClassificationRequest(model, batch, 2048, today, allowedLabels);
 
       let lastErr = null;
       let batchSuccess = false;
@@ -331,8 +505,6 @@
             body: JSON.stringify(reqBody),
             signal: controller.signal,
           });
-
-          clearTimeout(timer);
 
           if (!res.ok) {
             const errText = await res.text().catch(() => '');
@@ -368,35 +540,11 @@
           }
 
           const data = await res.json();
-          const contentStr = data && data.choices && data.choices[0] && data.choices[0].message
-            ? data.choices[0].message.content
-            : '{}';
-
-          const batchIds = batch.map(b => b.id);
-          const parsed = parseAiJsonSafely(contentStr, batchIds);
-          let items = parsed.items || parsed;
-
-          // 若返回数组格式，自动转为按 id 索引的对象
-          if (Array.isArray(items)) {
-            const map = {};
-            for (let m = 0; m < items.length; m++) {
-              const it = items[m];
-              if (it && it.id) map[String(it.id)] = it;
-            }
-            items = map;
-          }
-
-          if (items && typeof items === 'object') {
-            for (let j = 0; j < batch.length; j++) {
-              const id = batch[j].id;
-              const item = items[id] || {};
-              allResults[id] = {
-                category: item.category || '其他',
-                decision: item.decision || '普通浏览',
-                reason: item.reason || '',
-                updatedAt: Date.now(),
-              };
-            }
+          clearTimeout(timer);
+          const tags = readClassificationResults(data, batch, today, allowedLabels);
+          const updatedAt = Date.now();
+          for (const [id, tag] of Object.entries(tags)) {
+            allResults.set(id, { ...tag, updatedAt });
           }
 
           batchSuccess = true;
@@ -426,7 +574,7 @@
       }
     }
 
-    return allResults;
+    return Object.fromEntries(allResults);
   }
 
   /**
@@ -436,7 +584,15 @@
     try {
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
         const res = await chrome.storage.local.get([STORAGE_KEY_CONFIG]);
-        return Object.assign({}, DEFAULT_CONFIG, res[STORAGE_KEY_CONFIG] || {});
+        const saved = res[STORAGE_KEY_CONFIG] || {};
+        const config = { ...DEFAULT_CONFIG, ...saved, model: resolveModel(saved.model) };
+        if (saved.model && saved.model !== config.model) {
+          // 持久化失败时，本次仍使用迁移后的模型。
+          try {
+            await chrome.storage.local.set({ [STORAGE_KEY_CONFIG]: config });
+          } catch (e) {}
+        }
+        return config;
       }
     } catch (e) {}
     return Object.assign({}, DEFAULT_CONFIG);
@@ -448,7 +604,7 @@
   async function saveConfig(cfg) {
     try {
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        const toSave = Object.assign({}, cfg || {});
+        const toSave = { ...cfg, model: resolveModel(cfg?.model) };
         if (toSave.apiKey !== undefined) {
           toSave.apiKey = cleanApiKey(toSave.apiKey);
         }
@@ -466,32 +622,60 @@
     try {
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
         const res = await chrome.storage.local.get([STORAGE_KEY_TAGS]);
-        return res[STORAGE_KEY_TAGS] || {};
+        return validTags(res[STORAGE_KEY_TAGS]);
       }
     } catch (e) {}
     return {};
+  }
+
+  function validTags(tags) {
+    return Object.fromEntries(Object.entries(tags || {}).filter(([, tag]) => C.isValidAiTag(tag))
+      .map(([id, { category, ...tag }]) => [id, tag]));
   }
 
   /**
    * 增量合并保存笔记的 AI 标签
    */
   async function saveTags(newTags) {
-    try {
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        const cur = await loadSavedTags();
-        const merged = Object.assign({}, cur, newTags || {});
-        // 最多保留最近 1500 条
-        const keys = Object.keys(merged);
-        if (keys.length > 1500) {
-          keys.sort((a, b) => (merged[a].updatedAt || 0) - (merged[b].updatedAt || 0));
-          const toRemove = keys.slice(0, keys.length - 1500);
-          for (let i = 0; i < toRemove.length; i++) delete merged[toRemove[i]];
+    const validated = validTags(newTags);
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return validated;
+
+    return withTagLock(async () => {
+      const res = await chrome.storage.local.get([STORAGE_KEY_TAGS]);
+      const previous = validTags(res[STORAGE_KEY_TAGS]);
+      const merged = { ...previous, ...validated };
+      for (const id of Object.keys(validated)) {
+        if (previous[id]?.manual) {
+          merged[id].label = previous[id].label;
+          merged[id].manual = true;
         }
-        await chrome.storage.local.set({ [STORAGE_KEY_TAGS]: merged });
-        return merged;
       }
-    } catch (e) {}
-    return newTags || {};
+      // 自动结果保留最近 1500 条，手动标签单独保留。
+      const autoIds = Object.keys(merged).filter(id => !merged[id].manual);
+      if (autoIds.length > 1500) {
+        autoIds.sort((a, b) => (merged[a].updatedAt || 0) - (merged[b].updatedAt || 0));
+        for (const id of autoIds.slice(0, autoIds.length - 1500)) delete merged[id];
+      }
+      await chrome.storage.local.set({ [STORAGE_KEY_TAGS]: merged });
+      return merged;
+    });
+  }
+
+  async function saveManualLabel(id, input) {
+    const name = C.normalizeAiLabel(input);
+    if (input.trim() && !name) throw new Error('请输入一个 24 字以内的用途标签。');
+    return withTagLock(async () => {
+      const res = await chrome.storage.local.get([STORAGE_KEY_TAGS]);
+      const tags = validTags(res[STORAGE_KEY_TAGS]);
+      const labels = await loadLabels();
+      const label = findLabel(labels, name) || name || null;
+      const updated = { ...tags, [id]: { ...tags[id], label, manual: true, updatedAt: Date.now() } };
+      await chrome.storage.local.set({
+        [STORAGE_KEY_TAGS]: updated,
+        [STORAGE_KEY_LABELS]: mergeLabels(labels, [label]),
+      });
+      return updated;
+    });
   }
 
   /**
@@ -500,19 +684,24 @@
   async function clearTags() {
     try {
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        await chrome.storage.local.remove([STORAGE_KEY_TAGS]);
+        await withTagLock(() => chrome.storage.local.remove([STORAGE_KEY_TAGS, STORAGE_KEY_LABELS]));
+        return true;
       }
     } catch (e) {}
+    return false;
   }
 
   const RNAI = {
     DEFAULT_CONFIG: DEFAULT_CONFIG,
-    DECISION_META: DECISION_META,
+    DECISION_META: C.AI_DECISION_META,
     cleanApiKey: cleanApiKey,
     cleanJsonText: cleanJsonText,
     parseAiJsonSafely: parseAiJsonSafely,
     testConnection: testConnection,
     analyzeNotes: analyzeNotes,
+    prepareLabels: prepareLabels,
+    loadLabels: loadLabels,
+    saveManualLabel: saveManualLabel,
     loadConfig: loadConfig,
     saveConfig: saveConfig,
     loadSavedTags: loadSavedTags,

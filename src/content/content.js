@@ -2008,8 +2008,7 @@
       if (tag && tag !== 'all') {
         list = list.filter(function (n) {
           const info = state.aiTags && state.aiTags[n.id];
-          if (!info) return false;
-          return info.decision === tag || info.category === tag;
+          return C.matchesAiLabel(info, tag);
         });
       }
       result = list.filter(function (n) {
@@ -2117,10 +2116,8 @@
 
     try {
       chrome.storage.local.get([KEY_AI_TAGS], function (res) {
-        if (res && res[KEY_AI_TAGS]) {
-          state.aiTags = res[KEY_AI_TAGS];
-          if (stackState.open) renderStackCard();
-        }
+        state.aiTags = res?.[KEY_AI_TAGS] || {};
+        if (stackState.open) renderStackCard();
       });
     } catch (e) {}
 
@@ -2353,20 +2350,7 @@
     }
     stackState.els.author.textContent = note.author ? ('@' + note.author) : '';
     const aiTag = state.aiTags && state.aiTags[note.id];
-    if (aiTag) {
-      const decMap = {
-        '时效过期': '⚠️ 时效过期',
-        '营销广告': '📢 营销推广',
-        '干货保值': '💡 干货保值',
-        '普通浏览': '☕ 普通浏览',
-      };
-      const decText = decMap[aiTag.decision] || aiTag.decision || '';
-      const catText = aiTag.category ? ('[' + aiTag.category + '] ') : '';
-      const reasonText = aiTag.reason ? (' · ' + aiTag.reason) : '';
-      stackState.els.id.textContent = catText + decText + reasonText;
-    } else {
-      stackState.els.id.textContent = note.id ? ('ID: ' + note.id) : '';
-    }
+    stackState.els.id.textContent = C.normalizeAiLabel(aiTag?.label) || (note.id ? ('ID: ' + note.id) : '');
 
     // 状态判定与单模式专属展示
     const curMode = state.settings.mode;
@@ -4348,6 +4332,10 @@
 
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
       chrome.storage.onChanged.addListener(function (changes, area) {
+        if (area === 'local' && changes[KEY_AI_TAGS]) {
+          state.aiTags = changes[KEY_AI_TAGS].newValue || {};
+          if (stackState.open) renderStackCard();
+        }
         if (area === 'local' && changes[KEY_SETTINGS]) {
           const next = changes[KEY_SETTINGS].newValue;
           if (next && next.appearance !== (state.settings && state.settings.appearance)) {

@@ -19,6 +19,7 @@ let pollTimer = null;
 let lastState = null;
 let settingsOpen = false;
 let aiTagsCache = {};
+const aiPendingIds = new Set();
 let activeTagFilter = 'all';
 let isAiAnalyzing = false;
 let showProcessedNotes = false;
@@ -299,11 +300,7 @@ function getFilteredVisible(candidates, query, tagFilter) {
   }
   const tf = tagFilter !== undefined ? tagFilter : activeTagFilter;
   if (tf && tf !== 'all') {
-    list = list.filter(function (n) {
-      const info = aiTagsCache[n.id];
-      if (!info) return false;
-      return info.decision === tf || info.category === tf;
-    });
+    list = list.filter(n => C.matchesAiLabel(aiTagsCache[n.id], tf));
   }
   return list;
 }
@@ -708,24 +705,15 @@ function renderTagChips(candidates) {
   if (!bar || !container) return;
 
   const candList = candidates || [];
-  let taggedCount = 0;
-  const decCounts = {};
-  const catCounts = {};
+  const counts = new Map();
+  let unlabeled = 0;
+  for (const note of candList) {
+    const label = C.normalizeAiLabel(aiTagsCache[note.id]?.label);
+    if (label) counts.set(label, (counts.get(label) || 0) + 1);
+    else unlabeled++;
+  }
 
-  candList.forEach(function (n) {
-    const info = aiTagsCache[n.id];
-    if (info) {
-      taggedCount++;
-      if (info.decision) {
-        decCounts[info.decision] = (decCounts[info.decision] || 0) + 1;
-      }
-      if (info.category) {
-        catCounts[info.category] = (catCounts[info.category] || 0) + 1;
-      }
-    }
-  });
-
-  if (taggedCount === 0) {
+  if (!candList.length) {
     bar.hidden = true;
     return;
   }
@@ -742,40 +730,19 @@ function renderTagChips(candidates) {
     '</button>'
   );
 
-  // 决策类胶囊（置顶排在最前，带醒目警示与推荐配色）
-  const decOrder = [
-    { key: '时效过期', label: '⚠️ 时效过期', cls: 'rn-chip-warn' },
-    { key: '营销广告', label: '📢 营销推广', cls: 'rn-chip-danger' },
-    { key: '干货保值', label: '💡 干货保值', cls: 'rn-chip-safe' },
-    { key: '普通浏览', label: '☕ 普通浏览', cls: '' },
-  ];
-
-  decOrder.forEach(function (item) {
-    const cnt = decCounts[item.key] || 0;
-    if (cnt > 0) {
-      const isActive = activeTagFilter === item.key;
-      chips.push(
-        '<button class="rn-chip ' + item.cls + (isActive ? ' rn-chip-active' : '') + '" data-tag="' + esc(item.key) + '" type="button">' +
-        item.label + ' <span class="rn-chip-cnt">' + cnt + '</span>' +
-        '</button>'
-      );
-    }
-  });
-
-  // 主题分类胶囊（按数量从大到小排序）
-  const sortedCats = Object.keys(catCounts).sort(function (a, b) {
-    return catCounts[b] - catCounts[a];
-  });
-
-  sortedCats.forEach(function (cat) {
-    const cnt = catCounts[cat];
-    const isActive = activeTagFilter === cat;
+  for (const [label, count] of [...counts].sort((a, b) => b[1] - a[1])) {
+    const filter = 'label:' + label;
+    const isActive = activeTagFilter === filter;
     chips.push(
-      '<button class="rn-chip rn-chip-cat' + (isActive ? ' rn-chip-active' : '') + '" data-tag="' + esc(cat) + '" type="button">' +
-      esc(cat) + ' <span class="rn-chip-cnt">' + cnt + '</span>' +
+      '<button class="rn-chip rn-chip-cat' + (isActive ? ' rn-chip-active' : '') + '" data-tag="' + esc(filter) + '" type="button">' +
+      esc(label) + ' <span class="rn-chip-cnt">' + count + '</span>' +
       '</button>'
     );
-  });
+  }
+  if (unlabeled || activeTagFilter === 'unlabeled') {
+    chips.push('<button class="rn-chip' + (activeTagFilter === 'unlabeled' ? ' rn-chip-active' : '') +
+      '" data-tag="unlabeled" type="button">待分类 <span class="rn-chip-cnt">' + unlabeled + '</span></button>');
+  }
 
   container.innerHTML = chips.join('');
 }
@@ -835,7 +802,8 @@ function renderList(candidates, visible, st, query) {
   }
 
   if (!visList.length) {
-    const filterHint = activeTagFilter !== 'all' ? '（当前筛选：' + esc(activeTagFilter) + '）' : '';
+    const filterName = activeTagFilter === 'unlabeled' ? '待分类' : activeTagFilter.slice(6);
+    const filterHint = activeTagFilter !== 'all' ? '（当前筛选：' + esc(filterName) + '）' : '';
     container.innerHTML = '<div class="rn-empty">未找到匹配「' + esc(query || '全部') + '」' + filterHint + ' 的笔记。<br>可按 Esc 清空搜索或点击「全部」标签查看全部 ' + candList.length + ' 篇已加载笔记。</div>';
     return;
   }
@@ -851,25 +819,11 @@ function renderList(candidates, visible, st, query) {
   const itemsHtml = visList.slice(0, maxShow).map(function (n) {
     const isDone = processedSet.has(n.id);
     const isSel = !isDone && selectedSet.has(n.id);
-    const aiInfo = aiTagsCache[n.id] || null;
-
-    let tagsHtml = '';
-    if (aiInfo) {
-      const decCls = aiInfo.decision === '时效过期' ? 'rn-badge-warn'
-        : aiInfo.decision === '营销广告' ? 'rn-badge-danger'
-        : aiInfo.decision === '干货保值' ? 'rn-badge-safe'
-        : 'rn-badge-normal';
-      const decLabel = aiInfo.decision === '时效过期' ? '⚠️ 时效过期'
-        : aiInfo.decision === '营销广告' ? '📢 营销推广'
-        : aiInfo.decision === '干货保值' ? '💡 干货保值'
-        : '☕ 普通浏览';
-
-      tagsHtml = '<div class="rn-item-tags">' +
-        '<span class="rn-badge-tag ' + decCls + '" title="AI 决策建议: ' + esc(aiInfo.decision) + (aiInfo.reason ? ' (' + esc(aiInfo.reason) + ')' : '') + '">' + decLabel + '</span>' +
-        (aiInfo.category ? '<span class="rn-badge-tag rn-badge-cat">' + esc(aiInfo.category) + '</span>' : '') +
-        (aiInfo.reason ? '<span class="rn-badge-reason" title="' + esc(aiInfo.reason) + '">' + esc(aiInfo.reason) + '</span>' : '') +
-        '</div>';
-    }
+    const mainLabel = C.normalizeAiLabel(aiTagsCache[n.id]?.label);
+    const labelHtml = '<button class="rn-ai-edit-label' + (mainLabel ? ' rn-badge-tag rn-badge-cat' : '') +
+      '" type="button" title="编辑主标签">' + (mainLabel ? esc(mainLabel) : '设置标签') + '</button>';
+    const pendingText = aiPendingIds.has(n.id) ? '<span class="rn-badge-reason">待重试</span>' : '';
+    const tagsHtml = '<div class="rn-item-tags">' + labelHtml + pendingText + '</div>';
 
     const noteUrl = C.buildNoteUrl(n.url || n.id, n.xsecToken);
     return (
@@ -1424,7 +1378,63 @@ function bindEvents() {
     });
   }
 
-  // ✨ AI 分类按钮点击：触发 DeepSeek 语义分析
+  function refreshAiList() {
+    if (activeTagFilter !== 'all' && !getUnprocessedCandidates(lastState)
+      .some(note => C.matchesAiLabel(aiTagsCache[note.id], activeTagFilter))) {
+      activeTagFilter = 'all';
+    }
+    doSearchLocally();
+  }
+
+  const labelEditor = $('rn-ai-label-editor');
+  let editingNoteId = '';
+  if (labelEditor) {
+    const saveLabel = $('rn-ai-label-save');
+    const labelError = $('rn-ai-label-error');
+    $('rn-ai-label-cancel').addEventListener('click', () => labelEditor.close());
+    $('rn-ai-label-form').addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      if (saveLabel.disabled) return;
+      const id = editingNoteId;
+      saveLabel.disabled = true;
+      labelError.hidden = true;
+      try {
+        aiTagsCache = await RNAI.saveManualLabel(id, $('rn-ai-label-input').value);
+        aiPendingIds.delete(id);
+        refreshAiList();
+        labelEditor.close();
+      } catch (error) {
+        labelError.textContent = error.message || '保存主标签失败，请重试。';
+        labelError.hidden = false;
+      } finally {
+        saveLabel.disabled = false;
+      }
+    });
+    labelEditor.addEventListener('cancel', function (ev) {
+      if (saveLabel.disabled) ev.preventDefault();
+    });
+  }
+
+  async function openLabelEditor(id) {
+    if (!labelEditor || labelEditor.open || $('rn-ai-label-save').disabled) return;
+    editingNoteId = id;
+    const input = $('rn-ai-label-input');
+    const options = $('rn-ai-label-options');
+    $('rn-ai-label-error').hidden = true;
+    input.value = C.normalizeAiLabel(aiTagsCache[id]?.label);
+    options.replaceChildren();
+    labelEditor.showModal();
+    try {
+      const labels = await RNAI.loadLabels();
+      if (labelEditor.open && editingNoteId === id) {
+        options.replaceChildren(...labels.map(label => new Option(label, label)));
+      }
+    } catch (error) {
+      // 读取已有标签失败时，仍可以手动填写。
+    }
+  }
+
+  // AI 分类按钮点击：生成并复用主要用途标签
   const aiBtn = $('rn-btn-ai');
   if (aiBtn) {
     aiBtn.addEventListener('click', async function () {
@@ -1436,12 +1446,12 @@ function bindEvents() {
 
       let cfg = (RNAI && RNAI.loadConfig) ? await RNAI.loadConfig() : null;
       if (!cfg) cfg = Object.assign({}, RNAI.DEFAULT_CONFIG);
+      const currentModel = $('rn-ai-model')?.value || cfg.model;
 
       // 若当前输入框有内容，且与存储不一致，自动同步并静默持久化保存
       if (cleanedInputKey) {
-        if (cleanedInputKey !== cfg.apiKey) {
+        if (cleanedInputKey !== cfg.apiKey || currentModel !== cfg.model) {
           cfg.apiKey = cleanedInputKey;
-          const currentModel = $('rn-ai-model') ? $('rn-ai-model').value : (cfg.model || 'deepseek-chat');
           cfg.model = currentModel;
           await RNAI.saveConfig(cfg);
         }
@@ -1459,6 +1469,7 @@ function bindEvents() {
         return;
       }
 
+      if (isAiAnalyzing) return;
       const candList = getUnprocessedCandidates(lastState);
       if (!candList.length) {
         alert('当前暂无已读取的笔记数据。\n请在小红书页面滚动加载笔记或点击「① 读取列表」后再试。');
@@ -1466,10 +1477,17 @@ function bindEvents() {
       }
 
       // 区分未分析和已分析笔记
-      const unanalyzed = candList.filter(function (n) { return !aiTagsCache[n.id]; });
+      const unanalyzed = candList.filter(n => {
+        const tag = aiTagsCache[n.id];
+        return !tag || !Object.hasOwn(tag, 'label') || !C.hasAiAdvice(tag) || aiPendingIds.has(n.id);
+      });
+      const uncategorized = candList.filter(n => {
+        const tag = aiTagsCache[n.id];
+        return tag?.label === null && !tag.manual && n.title?.trim();
+      });
       let notesToAnalyze = unanalyzed;
 
-      if (unanalyzed.length === 0) {
+      if (unanalyzed.length === 0 && uncategorized.length < 3) {
         const redo = confirm('当前 ' + candList.length + ' 篇笔记全部已有打标结果。是否需要重新全部分析？');
         if (!redo) return;
         notesToAnalyze = candList;
@@ -1478,35 +1496,61 @@ function bindEvents() {
       isAiAnalyzing = true;
       aiBtn.classList.add('rn-loading');
       aiBtn.disabled = true;
-      const originText = '✨ AI 分类';
-      aiBtn.textContent = '✨ 分析中 (0/' + notesToAnalyze.length + ')';
+      const label = aiBtn.querySelector('span');
+      const originText = 'AI 分类';
+      label.textContent = '整理主标签…';
 
       try {
-        const newTags = await RNAI.analyzeNotes(cfg, notesToAnalyze, function (done, total) {
-          aiBtn.textContent = '✨ 分析中 (' + done + '/' + total + ')';
+        const previous = await RNAI.loadLabels();
+        const hasAutoResults = candList.some(note => {
+          const tag = aiTagsCache[note.id];
+          return tag && Object.hasOwn(tag, 'label') && C.hasAiAdvice(tag);
         });
+        const labels = await RNAI.prepareLabels(cfg, candList, hasAutoResults ? uncategorized : unanalyzed);
+        if (labels.length > previous.length) {
+          notesToAnalyze = [...new Map([...notesToAnalyze, ...uncategorized].map(note => [note.id, note])).values()];
+        }
+        if (!notesToAnalyze.length) {
+          alert('暂时没有适合新增的主标签。可以点击「设置标签」手动归类。');
+          label.textContent = originText;
+          return;
+        }
+        label.textContent = '分析中 (0/' + notesToAnalyze.length + ')';
+        const newTags = await RNAI.analyzeNotes(cfg, notesToAnalyze, function (done, total) {
+          label.textContent = '分析中 (' + done + '/' + total + ')';
+        }, labels);
 
-        const merged = await RNAI.saveTags(newTags);
-        aiTagsCache = merged;
-        aiBtn.textContent = '✓ 完成打标';
+        const validCount = Object.keys(newTags).length;
+        const pendingCount = notesToAnalyze.length - validCount;
+        if (validCount > 0) aiTagsCache = await RNAI.saveTags(newTags);
+        const unassigned = Object.keys(newTags).filter(id => !C.normalizeAiLabel(aiTagsCache[id]?.label)).length;
+        const summary = 'AI 分类完成 ' + validCount + ' 篇'
+          + (unassigned ? '，' + unassigned + ' 篇待分类' : '')
+          + (pendingCount ? '，' + pendingCount + ' 篇待重试' : '');
+        for (const note of notesToAnalyze) {
+          if (Object.hasOwn(newTags, note.id)) aiPendingIds.delete(note.id);
+          else aiPendingIds.add(note.id);
+        }
+        label.textContent = pendingCount ? '待重试 ' + pendingCount : '✓ 完成打标';
 
-        doSearchLocally();
+        refreshAiList();
 
         if (lastState && lastState.logs) {
           lastState.logs.push({
             t: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-            kind: 'ok',
-            msg: '✨ DeepSeek 成功为 ' + Object.keys(newTags).length + ' 篇笔记完成智能打标分类',
+            kind: pendingCount ? 'warn' : 'ok',
+            msg: summary,
           });
           renderLogs(lastState.logs);
         }
 
+        if (pendingCount) alert(summary + '。再次点击 AI 分类可重试。');
         setTimeout(function () {
-          aiBtn.textContent = originText;
+          if (!isAiAnalyzing) label.textContent = originText;
         }, 2200);
       } catch (err) {
         alert('AI 打标失败：' + (err && err.message ? err.message : String(err)));
-        aiBtn.textContent = originText;
+        label.textContent = originText;
       } finally {
         isAiAnalyzing = false;
         aiBtn.classList.remove('rn-loading');
@@ -1559,6 +1603,10 @@ function bindEvents() {
     }
     const item = ev.target && ev.target.closest ? ev.target.closest('.rn-item') : null;
     if (!item || !item.dataset.id) return;
+    if (ev.target.closest('.rn-ai-edit-label')) {
+      await openLabelEditor(item.dataset.id);
+      return;
+    }
     if (item.classList.contains('rn-done')) return;
     const noteId = item.dataset.id;
     await sendToTab('RN_TOGGLE_SELECTION', { noteId: noteId, shiftKey: !!ev.shiftKey });
@@ -1580,6 +1628,7 @@ function bindEvents() {
 
   // 双击列表项：快捷在原窗口上方独立小弹窗打开预览
   listEl.addEventListener('dblclick', function (ev) {
+    if (ev.target?.closest?.('.rn-ai-edit-label')) return;
     const item = ev.target && ev.target.closest ? ev.target.closest('.rn-item') : null;
     if (!item || !item.dataset.id) return;
     const link = item.querySelector('.rn-item-link');
@@ -1690,7 +1739,7 @@ function bindEvents() {
       if (cleaned !== raw) {
         aiKeyInput.value = cleaned;
       }
-      const model = $('rn-ai-model') ? $('rn-ai-model').value : 'deepseek-chat';
+      const model = $('rn-ai-model')?.value || RNAI.DEFAULT_CONFIG.model;
       if (RNAI && RNAI.saveConfig) {
         await RNAI.saveConfig({ apiKey: cleaned, model: model, baseUrl: 'https://api.deepseek.com' });
       }
@@ -1719,10 +1768,10 @@ function bindEvents() {
       const rawKey = ($('rn-ai-key') ? $('rn-ai-key').value : '');
       const apiKey = (RNAI && RNAI.cleanApiKey) ? RNAI.cleanApiKey(rawKey) : rawKey.trim();
       if ($('rn-ai-key')) $('rn-ai-key').value = apiKey;
-      const model = $('rn-ai-model') ? $('rn-ai-model').value : 'deepseek-chat';
+      const model = $('rn-ai-model')?.value || RNAI.DEFAULT_CONFIG.model;
       if (RNAI && RNAI.saveConfig) {
-        await RNAI.saveConfig({ apiKey: apiKey, model: model, baseUrl: 'https://api.deepseek.com' });
-        alert('✅ DeepSeek 密钥与配置已成功保存！');
+        const saved = await RNAI.saveConfig({ apiKey: apiKey, model: model, baseUrl: 'https://api.deepseek.com' });
+        alert(saved ? 'DeepSeek 密钥与配置已保存。' : '无法保存 DeepSeek 配置，请重试。');
       }
     });
   }
@@ -1733,7 +1782,7 @@ function bindEvents() {
       const rawKey = ($('rn-ai-key') ? $('rn-ai-key').value : '');
       const apiKey = (RNAI && RNAI.cleanApiKey) ? RNAI.cleanApiKey(rawKey) : rawKey.trim();
       if ($('rn-ai-key')) $('rn-ai-key').value = apiKey;
-      const model = $('rn-ai-model') ? $('rn-ai-model').value : 'deepseek-chat';
+      const model = $('rn-ai-model')?.value || RNAI.DEFAULT_CONFIG.model;
       if (!apiKey) {
         alert('请先填入 DeepSeek API Key');
         return;
@@ -1748,7 +1797,7 @@ function bindEvents() {
       aiTestBtn.disabled = false;
       aiTestBtn.textContent = '测试连接';
       if (res && res.ok) {
-        alert('✅ 连接成功！DeepSeek API Key 验证有效，可正常使用。');
+        alert('连接成功。DeepSeek 已返回有效的示例分类结果。');
       } else {
         alert('❌ 连接失败：' + (res && res.error ? res.error : '未知错误'));
       }
@@ -1758,11 +1807,17 @@ function bindEvents() {
   const aiClearBtn = $('rn-ai-clear');
   if (aiClearBtn) {
     aiClearBtn.addEventListener('click', async function () {
-      if (!confirm('确定清空本地缓存的全部 AI 标签吗？清空后若需再次分类需重新调用。')) return;
-      if (RNAI && RNAI.clearTags) {
-        await RNAI.clearTags();
+      if (isAiAnalyzing) {
+        alert('请等待本次分类结束后再清空。');
+        return;
+      }
+      if (!confirm('确定清空本地主标签、手动修改和清理建议吗？')) return;
+      if (!(await RNAI.clearTags())) {
+        alert('无法清空标签，请重试。');
+        return;
       }
       aiTagsCache = {};
+      aiPendingIds.clear();
       activeTagFilter = 'all';
       doSearchLocally();
       alert('已清空本地 AI 标签缓存！');
@@ -1800,6 +1855,7 @@ function bindEvents() {
     });
   }
   window.addEventListener('keydown', function (ev) {
+    if (labelEditor?.open) return;
     if (ev.key === 'Escape' || ev.key === 'Esc' || ev.keyCode === 27) {
       if (sponsorModal && !sponsorModal.hidden) {
         closeSponsorModal();
@@ -1879,7 +1935,11 @@ async function initAiSettings() {
     const keyInput = $('rn-ai-key');
     const modelSelect = $('rn-ai-model');
     if (keyInput && cfg.apiKey) keyInput.value = cfg.apiKey;
-    if (modelSelect && cfg.model) modelSelect.value = cfg.model;
+    if (modelSelect) {
+      const supported = Array.from(modelSelect.options).some(option => option.value === cfg.model);
+      if (!supported) modelSelect.add(new Option(cfg.model, cfg.model));
+      modelSelect.value = cfg.model;
+    }
   }
 }
 
