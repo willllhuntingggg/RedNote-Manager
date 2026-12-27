@@ -83,7 +83,6 @@
     cooldownEvery: 20,
     cooldownMs: 45000,
     keyword: '', // 搜索词：只过滤「看得见什么」和批量勾选，不再隐式决定执行范围
-    autoScroll: true,
     appearance: 'auto', // 'auto' (跟随系统) | 'light' (浅色) | 'dark' (深色)
   };
 
@@ -106,7 +105,6 @@
     const out = Object.assign({}, DEFAULTS);
     if (raw && typeof raw === 'object') {
       if (MODES[raw.mode]) out.mode = raw.mode;
-      if (typeof raw.autoScroll === 'boolean') out.autoScroll = raw.autoScroll;
       if (typeof raw.keyword === 'string') out.keyword = raw.keyword.slice(0, 200);
       if (raw.appearance === 'light' || raw.appearance === 'dark' || raw.appearance === 'auto') {
         out.appearance = raw.appearance;
@@ -248,32 +246,16 @@
 
   /* ============================ 关键词筛选 ============================ */
 
-  /**
-   * "美食, 旅行 -广告" → { include: ['美食','旅行'], exclude: ['广告'] }
-   * 用逗号/空格分隔，前缀 - 表示排除；空串表示不筛选。
-   */
+  // 空格或逗号分隔多个词，标题包含任意一个即可。
   function parseKeywords(raw) {
-    const terms = { include: [], exclude: [] };
-    String(raw || '')
-      .split(/[,，\s]+/)
-      .forEach(function (t) {
-        const s = t.trim().toLowerCase();
-        if (!s) return;
-        if (s.charAt(0) === '-' && s.length > 1) terms.exclude.push(s.slice(1));
-        else terms.include.push(s);
-      });
-    return terms;
+    return { include: String(raw || '').toLowerCase().split(/[,，\s]+/).filter(Boolean) };
   }
 
   function matchKeywords(note, terms) {
-    const inc = (terms && terms.include) || [];
-    const exc = (terms && terms.exclude) || [];
-    const hay = ((note && note.title) || '') + ' ' + ((note && note.author) || '') + ' ' + ((note && note.id) || '');
-    const lower = hay.toLowerCase();
-    for (let i = 0; i < exc.length; i++) if (lower.indexOf(exc[i]) !== -1) return false;
-    if (!inc.length) return true;
-    for (let i = 0; i < inc.length; i++) if (lower.indexOf(inc[i]) !== -1) return true;
-    return false;
+    const words = (terms && terms.include) || [];
+    if (!words.length) return true;
+    const title = String((note && note.title) || '').toLowerCase();
+    return words.some(function (word) { return title.includes(word); });
   }
 
   /* ============================ 人味节律 ============================ */
@@ -463,79 +445,21 @@
   /* ============================ 情感化文案与彩蛋里程碑 ============================ */
 
   const MILESTONES = [
-    {
-      count: 10,
-      title: '初见轻盈',
-      badge: '🌱',
-      tag: 'MILESTONE 10',
-      desc: '踏出数字断舍离的第一步，感觉真棒！',
-      quotes: [
-        '“种一棵树最好的时间是十年前，其次是现在。”',
-        '开始给数字生活卸下一副小担子。',
-        '放下 10 个旧执念，迎来 10 份新清爽。',
-      ],
-    },
-    {
-      count: 20,
-      title: '告别囤积',
-      badge: '🍃',
-      tag: 'MILESTONE 20',
-      desc: '不再盲目收集，开始懂得选择与放下。',
-      quotes: [
-        '少即是多，好的生活不需要填得太满。',
-        '清空的是负累，留下的是热爱。',
-        '给自己的心腾出了一片清净天地。',
-      ],
-    },
-    {
-      count: 50,
-      title: '心境清朗',
-      badge: '🌿',
-      tag: 'MILESTONE 50',
-      desc: '给收藏夹洗了个痛快的热水澡，视野豁然开朗！',
-      quotes: [
-        '信息若不消化，就只是心智的尘埃。',
-        '半百断舍离，生活越来越有松弛感。',
-        '你的时间很贵，留给真正值得的人与事。',
-      ],
-    },
-    {
-      count: 100,
-      title: '极简践行者',
-      badge: '🏆',
-      tag: 'CENTURY 100',
-      desc: '破百断舍离！向成百个过往执念潇洒挥手。',
-      quotes: [
-        '恭喜达成破百里程碑！生活轻装上阵。',
-        '真正富足的心，从不依赖囤积来寻找安全感。',
-        '愿你在纷繁世界里，始终保持内心的澄澈与专注。',
-      ],
-    },
-    {
-      count: 500,
-      title: '数字生活大师',
-      badge: '🌟',
-      tag: 'MASTER 500',
-      desc: '重塑自己的信息流，心无杂物，专注所爱。',
-      quotes: [
-        '五百篇过往化作养分，你已掌握专注的艺术。',
-        '不被信息洪流裹挟，做自己生活的主人。',
-        '极简不是一无所有，而是把所有留给最爱。',
-      ],
-    },
-    {
-      count: 1000,
-      title: '千帆过尽·归于本心',
-      badge: '👑',
-      tag: 'LEGEND 1000',
-      desc: '千篇过客，留下的是生活，放下的是执念。',
-      quotes: [
-        '千帆过尽，不染纤尘。生活从此轻盈自在。',
-        '能放下千般执念的人，内心定有无垠山海。',
-        '数字世界里的清行者，向你致敬。',
-      ],
-    },
+    { count: 10, tier: 'peek', title: '初次见面', desc: '咦，已经 10 篇了。' },
+    { count: 30, tier: 'peek', title: '有点默契', desc: '我才喝了一口。' },
+    { count: 100, tier: 'stage', title: '一百篇啦', desc: '等我找一下派对帽！' },
+    { count: 300, tier: 'stage', title: '一起起飞', desc: '这架纸飞机，应该能飞很远。' },
+    { count: 500, tier: 'card', title: '海边小憩', desc: '申请休息五分钟。' },
+    { count: 1000, tier: 'card', title: '一路同行', desc: '没想到，我们一起看了这么多。' },
   ];
+
+  const REVIEW_MILESTONES = [
+    { count: 1, tier: 'peek', motion: 'peek', title: '初次回顾', desc: '我也想看看。' },
+    { count: 20, tier: 'peek', motion: 'glasses', title: '又见面了', desc: '原来你喜欢这些。' },
+    { count: 100, tier: 'stage', motion: 'album', title: '翻开相册', desc: '这些都是你曾经的心动。' },
+    { count: 500, tier: 'card', motion: 'scope', title: '远方的风景', desc: '我们看了好多风景。' },
+    { count: 1000, tier: 'card', motion: 'cinema', title: '私人放映室', desc: '这是属于你的电影。' },
+  ].map(m => ({ ...m, review: true }));
 
   const EMOTION_QUOTES = {
     empty: {
@@ -563,11 +487,9 @@
       '深呼吸一下，喝口水，马上就好 🌿',
     ],
     roundEnd: [
-      '🎉 这一轮旧念头已重温完毕。生活向前，记忆沉淀 🌿',
-      '✨ 岁月常新，翻过这一批旧笔记，心里是不是更轻盈了？',
-      '☕ 过去种下的灵感已重逢一轮，无论是去是留，都是最好的安排。',
-      '🎈 属于过去的一幕已翻篇，去开启下一批探索吧！',
-      '🍃 重温完毕！每一个保留与告别，都是更了解自己的过程。',
+      '有些还喜欢，有些已经用上了。',
+      '留下几篇，还想再看。',
+      '这一轮，有重逢，也有告别。',
     ],
     batchDone: [
       '✨ 已为你完成 {n} 次断舍离，小红书和生活都轻盈了一点点～',
@@ -594,7 +516,7 @@
     let triggered = null;
     for (let i = 0; i < MILESTONES.length; i++) {
       const m = MILESTONES[i];
-      if (n >= m.count && !unlockedSet.has(m.count)) {
+      if (p < m.count && n >= m.count && !unlockedSet.has(m.count)) {
         triggered = m;
       }
     }
@@ -697,6 +619,7 @@
     summarize: summarize,
     findUndoTarget: findUndoTarget,
     MILESTONES: MILESTONES,
+    REVIEW_MILESTONES,
     EMOTION_QUOTES: EMOTION_QUOTES,
     checkMilestone: checkMilestone,
     getEmotionQuote: getEmotionQuote,

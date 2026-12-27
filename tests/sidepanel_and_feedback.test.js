@@ -348,7 +348,7 @@ test('叠卡速览交互引擎：随机回顾模式（随机下一个）与历�
   assert.strictEqual(stack.index, 0);
 });
 
-test('叠卡速览随机回顾：Fisher-Yates 无放回洗牌队列（本轮 100% 不重复且满轮自动重洗）', () => {
+test('叠卡速览随机回顾：Fisher-Yates 无放回洗牌队列（本轮不重复且满轮手动继续）', () => {
   const fs = require('fs');
   const path = require('path');
   const rootDir = path.resolve(__dirname, '..');
@@ -357,7 +357,7 @@ test('叠卡速览随机回顾：Fisher-Yates 无放回洗牌队列（本轮 100
   // 1. 验证源码中包含 shuffleList 洗牌算法实现
   assert.strictEqual(contentJs.includes('function shuffleList(arr) {'), true, '包含 Fisher-Yates 洗牌算法函数');
   assert.strictEqual(contentJs.includes("if (stackState.orderMode === 'random') {"), true, '随机模式应用洗牌队列');
-  assert.strictEqual(contentJs.includes("C.getEmotionQuote('roundEnd')"), true, '满轮后给出情感化温情轻提示并开启新一轮');
+  assert.strictEqual(contentJs.includes("C.getEmotionQuote('roundEnd')"), true, '满轮后展示回顾文案');
 
   // 2. 模拟洗牌算法无损性与零重复
   function shuffle(arr) {
@@ -392,16 +392,8 @@ test('叠卡速览随机回顾：Fisher-Yates 无放回洗牌队列（本轮 100
   assert.strictEqual(new Set(seenIdsThisRound).size, 20, '本轮内每一篇笔记仅出现 1 次，100% 绝无重复');
   assert.strictEqual(index, 19, '到达本轮最后一张');
 
-  // 4. 满轮后点击下一张触发重新洗牌并归零
-  let reshuffled = false;
-  if (index >= shuffled.length - 1) {
-    const newRound = shuffle(shuffled);
-    index = 0;
-    reshuffled = true;
-    assert.strictEqual(newRound.length, 20);
-  }
-  assert.strictEqual(reshuffled, true, '满轮后自动重洗进入新一轮');
-  assert.strictEqual(index, 0, '游标归零重新开始');
+  assert.ok(contentJs.includes('id="rn-round-next"'));
+  assert.ok(contentJs.includes('id="rn-round-exit"'));
 });
 
 test('叠卡速览交互引擎：按模式彻底解耦，收藏模式专注取消收藏，点赞模式专注取消点赞，单Action专属按钮与状态判定', () => {
@@ -1425,19 +1417,9 @@ test('撤销系统能够清晰区分单篇与批量操作，支持从操作记�
 });
 
 test('列表扫描机制：支持滚动深度扫描突破90条限制，支持增量合并与实时停止保留', () => {
-  // 1. 验证根据 autoScroll 设置计算 cap 上限
-  function computeCap(settings) {
-    const isAutoScroll = settings.autoScroll !== false;
-    return isAutoScroll ? 3000 : Math.max(60, (settings.maxPerRun || 30) * 3);
-  }
-
-  const defaultSettings = C.clampSettings(null);
-  assert.strictEqual(defaultSettings.autoScroll, true, '默认开启滚动加载全部');
-  assert.strictEqual(computeCap(defaultSettings), 3000, '开启滚动加载时上限提升至 3000 篇，杜绝 90~93 条人为截断');
-
-  const manualSettings = C.clampSettings({ autoScroll: false, maxPerRun: 30 });
-  assert.strictEqual(manualSettings.autoScroll, false);
-  assert.strictEqual(computeCap(manualSettings), 90, '仅在显式关闭滚动时才退守至 90 篇');
+  const legacy = C.clampSettings({ autoScroll: false, maxPerRun: 30 });
+  assert.ok(!Object.hasOwn(legacy, 'autoScroll'), '忽略旧版本的滚动开关');
+  assert.strictEqual(legacy.maxPerRun, 30, '保留清理批次上限');
 
   // 2. 验证增量合并逻辑：再次点击「读取列表」时继承已识别卡片，而不是清空后重复读取前93条
   const existingNotes = [
@@ -1542,21 +1524,13 @@ test('叠卡模式快捷键视觉美学：移除破坏圆形关闭按钮与翻�
   assert.ok(contentCode.includes('class="rn-stack-close" id="rn-stack-close" type="button" title="关闭 (Esc)">'), '关闭按钮保持纯粹简洁');
   assert.ok(!contentCode.includes('>× <kbd class="rn-stack-nav-kbd">Esc</kbd><'), '关闭按钮内禁止内嵌 Esc 徽标导致变形');
 
-  // 2. 叠卡右上角移除冗余撤销按钮（精简头部），底部独立栏自适应系统撤销快捷键（Mac ⌘Z / Win Ctrl+Z）
-  assert.ok(!contentCode.includes('id="rn-stack-undo"'), '右上角移除冗余撤销按钮，保持头部极简');
-  assert.ok(contentCode.includes('undoKeyLabel'), '撤销快捷键自适应系统架构');
-  assert.ok(contentCode.includes('id="rn-stack-prev"') && contentCode.includes('上一个'), '上一个按钮文案整洁自然且专业');
-  assert.ok(contentCode.includes('id="rn-stack-next"') && contentCode.includes('下一个'), '下一个按钮文案整洁自然且专业');
-
-  // 3. 底部独立快捷键指引栏 (rn-stack-tips) 结构与样式完整
-  assert.ok(contentCode.includes('class="rn-stack-tips"'), '必须包含底部独立快捷键栏');
-  assert.ok(contentCode.includes('<kbd>Space</kbd> 取消操作'), '提示栏明确指明 Space 快捷键');
-  assert.ok(contentCode.includes('<kbd>←</kbd> <kbd>→</kbd> 翻页'), '提示栏明确指明方向键翻页');
-  assert.ok(contentCode.includes('undoKeyLabel'), '提示栏自适应系统撤销快捷键');
-  assert.ok(contentCode.includes('<kbd>Esc</kbd> 关闭'), '提示栏明确指明 Esc 关闭');
-
-  assert.ok(styleCode.includes('.rn-stack-tips'), 'style.js 必须包含 rn-stack-tips 样式定义');
-  assert.ok(styleCode.includes('flex-wrap: nowrap !important;'), '操作栏严禁换行错位');
+  const footer = contentCode.indexOf('id="rn-stack-undo"');
+  assert.ok(footer > contentCode.indexOf('id="rn-stack-next"'), '撤销入口在翻页和操作区下方');
+  assert.ok(contentCode.includes('撤销上次操作 <kbd>') && contentCode.includes('undoKeyLabel'));
+  assert.ok(contentCode.includes('← 上一篇') && contentCode.includes('下一篇 →'));
+  assert.ok(contentCode.includes('<kbd class="rn-stack-kbd">Space</kbd>'));
+  assert.ok(!contentCode.includes('class="rn-stack-tips"'), '移除重复的快捷键栏');
+  assert.ok(styleCode.includes('#rn-stack-undo'));
 });
 
 test('防串仓隔离机制：切换 Tab 异步加载期严格阻断旧卡片写入新模式', () => {
@@ -2926,9 +2900,8 @@ test('侧边栏外观主题管理体系：light、dark、auto 设置项完整支
   const contentStylePath = path.join(__dirname, '../src/content/style.js');
   const contentStyleCode = fs.readFileSync(contentStylePath, 'utf8');
   assert.strictEqual(contentStyleCode.includes('.rn-stack-overlay[data-theme="light"]'), true, '样式表包含叠卡浅色主题根选择器');
-  assert.strictEqual(contentStyleCode.includes('.rn-stack-overlay[data-theme="light"] .rn-card-main'), true, '叠卡包含浅色主卡片背景样式');
-  assert.strictEqual(contentStyleCode.includes('.rn-stack-overlay[data-theme="light"] .rn-stack-action-btn.rn-btn-uncollect'), true, '叠卡浅色模式包含专属取消收藏暖黄按钮样式');
-  assert.strictEqual(contentStyleCode.includes('.rn-stack-overlay[data-theme="light"] .rn-stack-action-btn.rn-btn-unlike'), true, '叠卡浅色模式包含专属取消点赞玫红按钮样式');
+  assert.match(contentStyleCode, /\.rn-stack-overlay\[data-theme="light"\]\s*\{[^}]*--surface: #fff/);
+  assert.match(contentStyleCode, /\.rn-stack-action-btn\s*\{[^}]*background: var\(--primary\);[^}]*color: var\(--on-primary\)/);
 
   const contentJsPath = path.join(__dirname, '../src/content/content.js');
   const contentJsCode = fs.readFileSync(contentJsPath, 'utf8');
@@ -3086,7 +3059,7 @@ test('界面细节与控制状态交互演进：统计行拆分精简、已读�
 
   // 2. 已读取计数置于顶部模式行，按钮紧邻左侧标题，且tooltip具备完整教学指引
   assert.strictEqual(htmlContent.includes('id="rn-s-cand"'), true, '模式指示条包含 #rn-s-cand 已读取计数');
-  assert.strictEqual(htmlContent.includes('已读取'), true, '顶栏标题规范对齐「已读取 N 条收藏」');
+  assert.strictEqual(htmlContent.includes('已读取'), true, '副标题展示已读取篇数');
   assert.strictEqual(jsContent.includes('批量管理前需先读取页面数据'), true, '读取按钮包含解释新手需先读取数据的提示');
   assert.strictEqual(jsContent.includes('手动浏览'), true, '读取按钮包含手动在小红书页面滚动浏览加载的提示');
   assert.strictEqual(jsContent.includes('全新读取'), false, '提示文案已去除冗余的高级Shift快捷操作说明');
@@ -3144,12 +3117,11 @@ test('底部布局重排与交互防线：主操作区下移、全选/反选Arra
   assert.strictEqual(contentJs.includes("ev.key === 'Escape' || ev.key === 'Esc' || ev.keyCode === 27"), true, 'content.js 全局键位捕获支持 Esc 多码兼容');
   assert.strictEqual(jsContent.includes('RN_CLOSE_STACK_VIEW'), true, 'sidepanel.js 支持 Esc 键跨端联动关闭叠卡');
 
-  // 5. 验证操作记录与撤销按钮纯 Icon 紧凑化与折叠收起控制
-  assert.strictEqual(jsContent.includes('logExpanded = !logExpanded'), true, '支持操作记录折叠展开切换');
-  assert.strictEqual(htmlContent.includes('id="rn-log-collapse"'), true, 'HTML 包含操作记录可收缩容器');
-  assert.strictEqual(htmlContent.includes('id="rn-log-toggle"'), true, '包含操作记录折叠控制按钮');
-  assert.strictEqual(cssContent.includes('.rn-log-undo-btn') && cssContent.includes('flex: 0 0 38px;'), true, '撤销按钮为 38px 正方形 Icon 按钮');
-  assert.strictEqual(cssContent.includes('.rn-log-toggle-btn') && cssContent.includes('flex: 0 0 38px;'), true, '操作记录为 38px 正方形 Icon 按钮');
+  // 撤销和折叠控制分开，统计始终可见。
+  assert.ok(htmlContent.includes('id="rn-log-collapse" hidden'), '日志默认收起');
+  assert.ok(htmlContent.includes('aria-controls="rn-log-collapse"'), '统计行控制日志展示');
+  assert.ok(toggleIndex < htmlContent.indexOf('id="rn-s-ok"') && htmlContent.indexOf('id="rn-s-fail"') < htmlContent.indexOf('id="rn-log-collapse"'));
+  assert.ok(cssContent.includes('.rn-bottom-actions .rn-btn'), '撤销和主操作共用按钮高度');
 });
 
 test('专业设计与叠卡正序排序演进：去玩具化矢量图标、移除列表冗余id、叠卡正序/倒序/随机分段器', () => {
@@ -3327,16 +3299,15 @@ test('情感化设计、断舍离微语录与彩蛋里程碑视觉动效系统',
   const styleJs = fs.readFileSync(path.join(rootDir, 'src/content/style.js'), 'utf8');
 
   // 1. 里程碑成就激励统一步调在网页全屏视口居中呈现（避免侧边栏重复遮挡与拥挤）
-  assert.strictEqual(sidepanelHtml.includes('id="rn-btn-preview-milestone"'), true, '维护面板具备一键预览里程碑成就测试按钮');
-  assert.strictEqual(sidepanelJs.includes('previewMilestoneBtn'), true, '侧边栏绑定里程碑一键预览测试事件');
-  assert.strictEqual(sidepanelJs.includes('RN_PREVIEW_MILESTONE'), true, '侧边栏点击预览向页面端派发视口中央全屏展示指令');
+  assert.strictEqual(sidepanelHtml.includes('rn-btn-preview-milestone'), false, '设置中不显示开发预览按钮');
+  assert.ok(sidepanelJs.includes('RN_PREVIEW_MILESTONE'), '侧边栏向页面端派发成就预览指令');
   assert.strictEqual(sidepanelHtml.includes('id="rn-companion-banner"'), true, '侧边栏底部面板具备温情陪伴微语录');
 
   // 2. 页面端 Shadow DOM 模态框与视口中央动画系统
   assert.strictEqual(contentJs.includes('rn-page-milestone-overlay'), true, '页面端注入专属成就里程碑全屏浮层');
   assert.strictEqual(contentJs.includes('RN_PREVIEW_MILESTONE'), true, '页面端支持响应视口中央里程碑预览指令');
   assert.strictEqual(styleJs.includes('.rn-page-milestone-overlay'), true, '页面端具备里程碑遮罩样式');
-  assert.strictEqual(styleJs.includes('@keyframes rnConfettiFall'), true, '页面端具备撒花动画');
+  assert.strictEqual(styleJs.includes('@keyframes rnFlight'), true, '纸飞机小剧场动画');
 
   // 叠卡模式开启时保持侧边栏常驻（便于随时搜索筛选联动），并维持自动下一个开关精简
   assert.strictEqual(contentJs.includes('RN_STACK_OPENED'), false, '开启叠卡时不再发送强制关闭侧边栏的广播');
@@ -3353,7 +3324,9 @@ test('情感化设计、断舍离微语录与彩蛋里程碑视觉动效系统',
 
   // 4. 批量执行与冷却中的温情陪伴微语录轮播
   assert.strictEqual(sidepanelJs.includes('startCompanionRotation'), true, '执行时启动陪伴语录轮播');
-  assert.strictEqual(contentJs.includes("C.getEmotionQuote('cooldown')"), true, '批量冷却时输出温情陪伴文案');
+  assert.ok(!contentJs.includes("C.getEmotionQuote('cooldown')"), '休息日志仅显示进度和时长');
+  assert.ok(!contentJs.includes('已连续清理 '), '不再每十篇打断叠卡回顾');
+  assert.ok(sidepanelHtml.includes('id="rn-batch-result"'));
 
   // 5. 叠卡左滑/右滑按钮文案保持原样（不制造歧义），同时满轮时随机给出温情回顾语
   assert.strictEqual(contentJs.includes("C.getEmotionQuote('roundEnd')"), true, '叠卡满轮换批时随机给出温情回顾文案');
@@ -3364,8 +3337,13 @@ test('情感化设计、断舍离微语录与彩蛋里程碑视觉动效系统',
   assert.strictEqual(contentJs.includes("RN_MILESTONE_UNLOCKED"), true, '达成里程碑向全局广播事件');
   assert.strictEqual(sidepanelJs.includes("RN_MILESTONE_UNLOCKED"), true, '侧边栏监听里程碑解锁广播');
 
-  // 7. 赞赏与设置页真实开发者的温度（真诚与连接）
-  assert.strictEqual(sidepanelHtml.includes('3000+ 篇收藏夹逼疯的用户'), true, '设置面板包含独立开发者的温度心声');
+  assert.match(sidepanelHtml, /清理参数[\s\S]*?批量取消收藏和取消点赞[\s\S]*?建议使用默认参数/);
+  for (const key of ['limit', 'delay', 'pause']) {
+    assert.ok(sidepanelHtml.includes('id="rn-help-' + key + '"'));
+    assert.ok(sidepanelHtml.includes('aria-describedby="rn-help-' + key + '"'));
+  }
+  // 7. 赞赏入口与扫码提示
+  assert.strictEqual(sidepanelHtml.includes('微信扫一扫，支持作者'), true, '赞赏弹窗提供微信扫码引导');
   assert.strictEqual(sidepanelHtml.includes('乌龙茶'), true, '赞赏文案采用温暖不市侩的乌龙茶意向');
 });
 

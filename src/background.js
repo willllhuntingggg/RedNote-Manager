@@ -65,3 +65,24 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     return;
   }
 });
+
+// Serialize updates across tabs. Only store IDs, grouped by suffix to keep writes small.
+let reviewTail = Promise.resolve();
+async function recordReview(id) {
+  const key = 'rn:review:' + id.slice(-2);
+  const totalKey = 'rn:review_total';
+  const saved = await chrome.storage.local.get([key, totalKey]);
+  const ids = saved[key] || [];
+  const total = saved[totalKey] || 0;
+  if (ids.includes(id)) return { total, fresh: false };
+  await chrome.storage.local.set({ [key]: [...ids, id], [totalKey]: total + 1 });
+  return { total: total + 1, fresh: true };
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, respond) => {
+  if (msg?.type !== 'RN_RECORD_REVIEW' || !sender.tab || !/^[a-f0-9]{24}$/i.test(msg.id)) return;
+  const result = reviewTail.then(() => recordReview(msg.id.toLowerCase()));
+  reviewTail = result.catch(error => console.warn('回顾记录保存失败', error));
+  result.then(respond, () => respond({ error: true }));
+  return true;
+});

@@ -118,15 +118,16 @@ test('describeError 串出可排查的信息', () => {
   assert.match(s, /message=y/);
 });
 
-test('关键词：包含 / 排除 / 空规则', () => {
+test('标题搜索支持多个关键词，连字符按普通文字匹配', () => {
   const t = C.parseKeywords('美食, 旅行, -广告, -抽奖');
-  assert.deepStrictEqual(t.include, ['美食', '旅行']);
-  assert.deepStrictEqual(t.exclude, ['广告', '抽奖']);
+  assert.deepStrictEqual(t.include, ['美食', '旅行', '-广告', '-抽奖']);
   assert.deepStrictEqual(C.parseKeywords('').include, []);
 
   const note = { id: 'a'.repeat(24), title: '周末去杭州吃美食' };
   assert.strictEqual(C.matchKeywords(note, t), true);
-  assert.strictEqual(C.matchKeywords({ id: 'x', title: '美食广告' }, t), false, '排除词优先');
+  assert.strictEqual(C.matchKeywords({ title: '美食广告' }, t), true);
+  assert.strictEqual(C.matchKeywords({ title: '品牌-广告' }, t), true);
+  assert.strictEqual(C.matchKeywords({ title: '广告' }, t), false);
   assert.strictEqual(C.matchKeywords({ id: 'x', title: '读书笔记' }, t), false);
   assert.strictEqual(C.matchKeywords({ id: 'x', title: '读书笔记' }, C.parseKeywords('')), true, '无规则放行');
   // 中文逗号、大小写
@@ -179,10 +180,11 @@ test('selectRange 做 Shift 区间选择', () => {
   assert.deepStrictEqual(C.selectRange(ids, 'x', 2), ['a', 'b', 'c'], '非法索引回落为 0');
 });
 
-test('matchKeywords 也能匹配作者字段', () => {
-  const terms = C.parseKeywords('张三');
-  assert.strictEqual(C.matchKeywords({ id: 'x', title: '美食', author: '张三' }, terms), true);
-  assert.strictEqual(C.matchKeywords({ id: 'x', title: '美食' }, terms), false);
+test('搜索仅匹配标题，忽略大小写，不匹配作者或笔记 ID', () => {
+  const terms = C.parseKeywords('codE');
+  assert.strictEqual(C.matchKeywords({ title: 'My Code Notes' }, terms), true);
+  assert.strictEqual(C.matchKeywords({ title: '美食', author: 'Code' }, terms), false);
+  assert.strictEqual(C.matchKeywords({ id: 'xcode123' }, terms), false);
 });
 
 test('findUndoTarget 能够清晰区分单篇撤销与批量撤销', () => {
@@ -265,16 +267,15 @@ test('findUndoTarget 能够清晰区分单篇撤销与批量撤销', () => {
 });
 
 test('情感化设计与彩蛋里程碑逻辑完整性', () => {
-  // 1. 里程碑门槛覆盖 10, 20, 50, 100, 500, 1000
-  const expectedThresholds = [10, 20, 50, 100, 500, 1000];
+  // 1. 里程碑门槛覆盖 10, 30, 100, 300, 500, 1000
+  const expectedThresholds = [10, 30, 100, 300, 500, 1000];
   assert.deepStrictEqual(C.MILESTONES.map(m => m.count), expectedThresholds);
 
-  // 每个里程碑必须有清晰的称谓、徽章图标与走心名言列表
+  // 每个里程碑必须有清晰的称谓、层级和台词
   C.MILESTONES.forEach(m => {
     assert.ok(m.title && m.title.length > 0);
-    assert.ok(m.badge && m.badge.length > 0);
+    assert.ok(['peek', 'stage', 'card'].includes(m.tier));
     assert.ok(m.desc && m.desc.length > 0);
-    assert.ok(Array.isArray(m.quotes) && m.quotes.length >= 2);
   });
 
   // 2. checkMilestone 触发判定
@@ -284,15 +285,15 @@ test('情感化设计与彩蛋里程碑逻辑完整性', () => {
   const m10 = C.checkMilestone(5, 10, []);
   assert.notStrictEqual(m10, null);
   assert.strictEqual(m10.count, 10);
-  assert.strictEqual(m10.title, '初见轻盈');
+  assert.strictEqual(m10.title, '初次见面');
 
   // 如果 10 已经被解锁过了，从 10 增长到 15：不触发
   assert.strictEqual(C.checkMilestone(10, 15, [10]), null);
 
-  // 从 15 一口气处理了 40 篇达到 55 篇：跨越 20 和 50，返回最高达成的 50
-  const m50 = C.checkMilestone(15, 55, [10]);
-  assert.notStrictEqual(m50, null);
-  assert.strictEqual(m50.count, 50);
+  assert.equal(C.checkMilestone(0, 55, []).count, 30);
+  assert.equal(C.checkMilestone(55, 56, [30]), null);
+  assert.equal(C.checkMilestone(0, 320, []).count, 300);
+  assert.equal(C.checkMilestone(29, 30, [10, 30]), null);
 
   // 3. getEmotionQuote 随机文案测试
   const emptyCollect = C.getEmotionQuote('empty', 'uncollect');

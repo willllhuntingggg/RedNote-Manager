@@ -35,8 +35,8 @@ const html = `<!doctype html><html><head><title>主页</title></head><body>
   <div class="user-page">
     <div class="user-info"><button>编辑资料</button></div>
     <div class="tab-bar">
-      <div class="reds-tab-item sub-tab-list active" data-tab="笔记">笔记 12</div>
-      <div class="reds-tab-item sub-tab-list" data-tab="收藏">收藏 3</div>
+      <div class="reds-tab-item sub-tab-list" data-tab="笔记">笔记 12</div>
+      <div class="reds-tab-item sub-tab-list active" data-tab="收藏">收藏 3</div>
       <div class="reds-tab-item sub-tab-list" data-tab="点赞">点赞 2</div>
     </div>
     <div class="feeds-container">${cards}</div>
@@ -59,6 +59,10 @@ const dom = new JSDOM(html, {
   virtualConsole: vc,
 });
 const win = dom.window;
+// jsdom 不做布局，给模拟的收藏卡片提供可见尺寸。
+win.HTMLElement.prototype.getBoundingClientRect = function () {
+  return new win.DOMRect(0, 0, 220, 300);
+};
 
 /* ---------- 极简 chrome API 桩 ---------- */
 const store = {};
@@ -150,7 +154,9 @@ const shadow = () => {
   const action = (a) => listeners.forEach((fn) => fn(typeof a === 'string' ? { type: 'RN_ACTION', action: a } : a, {}, () => {}));
 
   action('scan');
-  await wait(4000);
+  const deadline = Date.now() + 20000;
+  while (win.__rnManager.state.running && Date.now() < deadline) await wait(100);
+  ok(!win.__rnManager.state.running, '读取结束后再启动清理');
   ok(win.__rnManager.state.candidates.length === 3, '读取列表拿到 3 篇（实际 ' + win.__rnManager.state.candidates.length + '）');
   ok(shadow().querySelector('#rn-bar-count').textContent === '0', '初始勾选为 0');
 
@@ -164,8 +170,7 @@ const shadow = () => {
   win.__rnManager.state.settings.minDelay = 800;
   win.__rnManager.state.settings.maxDelay = 800;
   win.__rnManager.state.settings.maxPerRun = 10;
-  action('start');
-  await wait(6000);
+  await win.__rnManager.start();
 
   ok(calls.length === 3, '发出 3 次写请求（实际 ' + calls.length + '）');
   ok(calls.every((c) => c.path === '/api/sns/web/v1/note/uncollect'), '走的是 uncollect 接口');
@@ -181,8 +186,15 @@ const shadow = () => {
   ok(win.__rnManager.state.stats.ok === 3, '成功计数为 3');
   ok(win.__rnManager.state.running === false, '运行结束后状态复位');
 
+  const summary = win.__rnManager.state.logs.find(l => l.undoType === 'batch');
+  ok(summary && summary.canUndo && summary.count === 3 && !!summary.batchId &&
+    store['rn:history'].every(entry => entry.batchId === summary.batchId), '批量结算与撤销历史使用同一批次编号');
+  ok(store['rn:lifetime_cleaned'] === 3, '结算后保存累计清理计数');
+
   // ---- 处理完自动取消勾选 ----
-  ok(win.__rnManager.state.candidates.length === 3, '候选仍在');
+  action({ type: 'RN_GET_STATE' });
+  ok(win.__rnManager.state.candidates.length === 3, '页面再次同步后仍可识别候选');
+  ok(win.__rnManager.visible().length === 0, '已处理的笔记不会再次进入可选列表');
   ok(win.__rnManager.state.selected.size === 0, '处理完的自动移出勾选（实际 ' + win.__rnManager.state.selected.size + '）');
 
   ok(errors.length === 0, '无未捕获的页面错误' + (errors.length ? '：' + errors[0] : ''));

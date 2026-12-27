@@ -31,6 +31,8 @@
   const KEY_PROCESSED = 'rn:processed';
   const KEY_HISTORY = 'rn:history';
   const KEY_AI_TAGS = 'rn:ai_tags';
+  const KEY_COUNTED = 'rn:counted_notes';
+  const counted = new Map(); // note ID → active cleanup flags (collection 1, like 2)
   const KEY_LIFETIME = 'rn:lifetime_cleaned';
   const KEY_UNLOCKED_MILESTONES = 'rn:unlocked_milestones';
   const PROFILE_RE = /\/user\/profile(?:\/([0-9a-f]{24}))?/i;
@@ -78,19 +80,46 @@
     stopRequested: false,
     stats: { ok: 0, fail: 0, risk: false, startedAt: 0, total: 0 },
     logs: [],
+    batchResult: null,
     mounted: false,
     els: null,
     sidepanelConnected: typeof chrome !== 'undefined' && (!chrome.runtime || !chrome.runtime.onConnect),
   };
 
-  // 监听侧边栏长链接生命周期：侧边栏关闭时自动释放页面卡片暗化
+  // 扩展重载后，搜索消息可能先于长连接到达。暂用侧栏每秒的状态请求确认它仍然打开。
+  const panelPorts = new Set();
+  const previewPorts = new Set();
+  let panelActivityTimer;
+  function notePanelActivity() {
+    if (panelPorts.size || !chrome.runtime.onConnect) return false;
+    clearTimeout(panelActivityTimer);
+    panelActivityTimer = setTimeout(function () {
+      state.sidepanelConnected = false;
+      refreshPageCards();
+    }, 3500);
+    const reconnected = !state.sidepanelConnected;
+    state.sidepanelConnected = true;
+    return reconnected;
+  }
+
+  // 长连接建立后由断开事件立即恢复页面。
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect) {
     try {
       chrome.runtime.onConnect.addListener(function (port) {
         if (port.name === 'rn-sidepanel') {
+          clearTimeout(panelActivityTimer);
+          panelPorts.add(port);
+          port.onMessage?.addListener(msg => {
+            if (msg.type !== 'RN_PREVIEW_SHORTCUT_ENABLED') return;
+            if (msg.enabled) previewPorts.add(port);
+            else previewPorts.delete(port);
+          });
           state.sidepanelConnected = true;
           refreshPageCards();
           port.onDisconnect.addListener(function () {
+            previewPorts.delete(port);
+            panelPorts.delete(port);
+            if (panelPorts.size) return;
             state.sidepanelConnected = false;
             refreshPageCards();
           });
@@ -123,10 +152,14 @@
     return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
   }
 
-  function log(msg, kind, extra) {
+  function appendLog(msg, kind, extra) {
     const entry = Object.assign({ t: stamp(), msg: String(msg), kind: kind || 'info' }, extra || {});
     state.logs.push(entry);
     if (state.logs.length > LOG_CAP) state.logs.shift();
+  }
+
+  function log(msg, kind, extra) {
+    appendLog(msg, kind, extra);
     broadcastState();
     if (kind === 'err') console.warn('[RedNote Manager]', msg);
   }
@@ -170,7 +203,8 @@
 
   async function loadStorage() {
     try {
-      const got = await chrome.storage.local.get([KEY_SETTINGS, KEY_PROCESSED, KEY_HISTORY, KEY_AI_TAGS, KEY_LIFETIME, KEY_UNLOCKED_MILESTONES]);
+      const got = await chrome.storage.local.get(['rn:review_total', KEY_SETTINGS, KEY_PROCESSED, KEY_HISTORY, KEY_AI_TAGS, KEY_COUNTED, KEY_LIFETIME, KEY_UNLOCKED_MILESTONES]);
+      state.reviewTotal = got['rn:review_total'] || 0;
       state.settings = C.clampSettings(got[KEY_SETTINGS]);
       const p = got[KEY_PROCESSED] || {};
       state.processed.uncollect = Array.isArray(p.uncollect) ? p.uncollect.slice(-PROCESSED_CAP) : [];
@@ -179,6 +213,19 @@
       state.aiTags = got[KEY_AI_TAGS] || {};
       state.lifetimeCleaned = Number(got[KEY_LIFETIME]) || 0;
       state.unlockedMilestones = Array.isArray(got[KEY_UNLOCKED_MILESTONES]) ? got[KEY_UNLOCKED_MILESTONES] : [];
+      const saved = got[KEY_COUNTED];
+      if (Array.isArray(saved)) {
+        for (const [id, flags] of saved) counted.set(id, flags);
+      } else if (state.lifetimeCleaned) {
+        // Older releases kept only a total and recent processed IDs.
+        for (const id of state.processed.uncollect) counted.set(id, 1);
+        for (const id of state.processed.unlike) counted.set(id, (counted.get(id) || 0) | 2);
+      }
+      const known = state.unlockedMilestones.length;
+      recordThresholds();
+      if (known !== state.unlockedMilestones.length) {
+        quietly(chrome.storage.local.set({ [KEY_UNLOCKED_MILESTONES]: state.unlockedMilestones }));
+      }
     } catch (e) {
       console.warn('[RedNote Manager] 读取存储失败', e);
     }
@@ -189,10 +236,13 @@
     return p;
   }
 
-  function saveSettings() {
+  async function saveSettings() {
     try {
-      quietly(chrome.storage.local.set({ [KEY_SETTINGS]: state.settings }));
-    } catch (e) { /* 扩展重载时忽略 */ }
+      await chrome.storage.local.set({ [KEY_SETTINGS]: state.settings });
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   function saveProcessed() {
@@ -216,6 +266,35 @@
     return state.processed[mode].indexOf(id) !== -1;
   }
 
+  function recordThresholds() {
+    for (const { count } of C.MILESTONES) {
+      if (count <= state.lifetimeCleaned && !state.unlockedMilestones.includes(count)) {
+        state.unlockedMilestones.push(count);
+      }
+    }
+  }
+
+  function updateCount(mode, id, undo = false) {
+    const flag = mode === 'uncollect' ? 1 : 2;
+    const before = counted.get(id) || 0;
+    const after = undo ? before & ~flag : before | flag;
+    if (before === after) return;
+    if (after) counted.set(id, after);
+    else counted.delete(id);
+    if (!before) state.lifetimeCleaned++;
+    if (!after) state.lifetimeCleaned = Math.max(0, state.lifetimeCleaned - 1);
+    quietly(chrome.storage.local.set({ [KEY_LIFETIME]: state.lifetimeCleaned, [KEY_COUNTED]: [...counted] }));
+  }
+
+  function settleMilestones(previous, celebrate = true) {
+    const milestone = C.checkMilestone(previous, state.lifetimeCleaned, state.unlockedMilestones);
+    if (!milestone) return null;
+    recordThresholds();
+    quietly(chrome.storage.local.set({ [KEY_UNLOCKED_MILESTONES]: state.unlockedMilestones }));
+    if (celebrate) unlockMilestone(milestone);
+    return milestone;
+  }
+
   function markProcessed(mode, id) {
     if (isProcessed(mode, id)) return;
     state.processed[mode].push(id);
@@ -226,6 +305,7 @@
   }
 
   function unmarkProcessed(mode, id) {
+    updateCount(mode, id, true);
     const i = state.processed[mode].indexOf(id);
     if (i !== -1) {
       state.processed[mode].splice(i, 1);
@@ -580,14 +660,14 @@
       if (t && t.textContent && t.textContent.trim()) { title = t.textContent.trim(); break; }
     }
     if (!title) {
-      const titleEl = el.querySelector('.title, .footer, [class*="title"], a[title]');
+      const titleEl = el.querySelector('[class*="title"], a.cover[title]');
       if (titleEl) title = (titleEl.getAttribute('title') || titleEl.textContent || '').trim();
     }
     let cover = '';
     const img = $('img', el);
     if (img) {
       cover = img.getAttribute('src') || img.getAttribute('data-src') || '';
-      if (!title) title = (img.getAttribute('alt') || '').trim();
+      if (!title && img.closest('.cover')) title = (img.getAttribute('alt') || '').trim();
     }
 
     // 提取作者：必须限定在作者区域内部，严禁在卡片外层误抓其他链接！
@@ -1230,11 +1310,9 @@
       return (state.modeCache && state.modeCache[m]) || [];
     }
 
-    const isAutoScroll = state.settings.autoScroll !== false;
-    // 当开启「滚动加载全部」时，不再人为截断在 maxPerRun * 3 (如90条)，支持深度加载至 3000 条或页面末尾；
-    // 仅在明确关闭滚动时才退守至当前单批上限
-    const cap = isAutoScroll ? 3000 : Math.max(60, state.settings.maxPerRun * 3);
-    const budget = isAutoScroll ? 120000 : 15000;
+    // 读取深度独立于单次清理上限，用户可以随时停止并保留已读取的笔记。
+    const cap = 3000;
+    const budget = 120000;
     const started = nowMs();
 
     // 增量合并：若当前模式已缓存有笔记，继承已有集合，避免重复扫描时丢弃或回退
@@ -1606,11 +1684,13 @@
   }
 
   function refreshPageCards() {
-    if (!state.mounted) return;
+    // 扩展重载后，旧脚本的定时器不能再修改新实例管理的卡片。
+    if (!state.mounted || !state.els?.host?.isConnected) return;
     if (!PROFILE_RE.test(location.pathname)) return;
     ensurePageStyle();
 
-    document.documentElement.setAttribute('data-rn-tab', isRelevantTab() ? '1' : '0');
+    const tabFlag = isRelevantTab() ? '1' : '0';
+    if (document.documentElement.dataset.rnTab !== tabFlag) document.documentElement.dataset.rnTab = tabFlag;
 
     const mode = state.settings.mode;
     const rawQuery = (state.settings.keyword || '').trim();
@@ -1629,7 +1709,8 @@
         // 核心安全隔离：自己的原创笔记，绝对不加勾选框！
         const oldBadge = el.querySelector(':scope > .rn-pick');
         if (oldBadge) oldBadge.remove();
-        el.classList.remove('rn-card-sel', 'rn-card-dim', 'rn-card-done');
+        el.querySelector(':scope > .rn-filter-mask')?.remove();
+        el.classList.remove('rn-card-sel', 'rn-card-done');
         continue;
       }
       relevantCount++;
@@ -1648,25 +1729,33 @@
         el.classList.remove('rn-card-sel');
         badge.classList.remove('rn-on', 'rn-done');
       }
-      badge.dataset.rnId = id;
+      if (badge.dataset.rnId !== id) badge.dataset.rnId = id;
 
       const sel = state.selected.has(id);
       const done = isProcessed(mode, id);
-      const match = !rawQuery || C.matchKeywords(
-        { id: id, title: (noteById(id) || noteFromCard(el) || {}).title || '' },
-        terms
-      );
+      const match = !rawQuery || C.matchKeywords(n || { id }, terms);
       if (match) matchedCount++;
 
       el.classList.toggle('rn-card-sel', sel && !done);
-      // 只有在侧边栏保持连接打开时才对非命中卡片进行视觉暗化
-      el.classList.toggle('rn-card-dim', state.sidepanelConnected && !!rawQuery && !match);
+      // 搜索只管理自己的静态遮罩，不改动小红书瀑布流卡片的透明度、过渡或类名。
+      const dim = state.sidepanelConnected && !match;
+      const mask = el.querySelector(':scope > .rn-filter-mask');
+      if (dim && !mask) {
+        const overlay = document.createElement('span');
+        overlay.className = 'rn-filter-mask';
+        overlay.setAttribute('aria-hidden', 'true');
+        el.appendChild(overlay);
+      } else if (!dim && mask) {
+        mask.remove();
+      }
       badge.classList.toggle('rn-on', sel && !done);
       badge.classList.toggle('rn-done', done);
-      badge.setAttribute('aria-checked', sel ? 'true' : 'false');
-      badge.title = done
+      const checked = sel ? 'true' : 'false';
+      if (badge.getAttribute('aria-checked') !== checked) badge.setAttribute('aria-checked', checked);
+      const title = done
         ? '这篇已经处理过了'
         : (sel ? '取消勾选（Shift 点击可区间多选）' : '勾选这篇（Shift 点击可区间多选）');
+      if (badge.title !== title) badge.title = title;
     }
 
     updateFilterPill(rawQuery, matchedCount, relevantCount);
@@ -1689,18 +1778,16 @@
     pill.classList.toggle('rn-pill-stacked', isWrapVisible);
 
     const escQ = q.length > 12 ? q.slice(0, 12) + '…' : q;
-    if (m === 0 && t > 0) {
-      txt.innerHTML = '正在筛选：“<b>' + esc(escQ) + '</b>”（当前页面 0 篇匹配）';
-    } else {
-      txt.innerHTML = '正在筛选：“<b>' + esc(escQ) + '</b>”（已匹配 <b>' + m + '</b>/' + t + ' 篇）';
-    }
-    pill.classList.add('rn-show');
+    const label = '正在搜索「<b>' + esc(escQ) + '</b>」 · ' +
+      (m === 0 ? '当前页面 0 篇匹配' : '当前页面 <b>' + m + '</b>/' + t + ' 篇匹配');
+    if (txt.innerHTML !== label) txt.innerHTML = label;
+    pill.classList.toggle('rn-show', true);
   }
 
   function clearPageCards() {
     if (pageTimer) { clearInterval(pageTimer); pageTimer = null; }
     try {
-      $$('.rn-pick').forEach(function (b) { b.remove(); });
+      $$('.rn-pick, .rn-filter-mask').forEach(function (b) { b.remove(); });
       cardNodes().forEach(function (el) {
         el.classList.remove('rn-card-sel', 'rn-card-dim', 'rn-card-done');
         if (el.dataset.rnPos === '1' && el.style && el.style.position === 'relative') el.style.position = '';
@@ -1764,6 +1851,35 @@
     }, true);
 
     const onGlobalKeydown = function (ev) {
+      if (ev.isComposing || ev.defaultPrevented) return;
+      // 预览弹窗会接管焦点。由设置页维护预览序号，切换焦点后仍能接着看。
+      if (previewPorts.size && ev.code === 'KeyM' && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+        const target = ev.composedPath()[0];
+        if (!ev.isTrusted || target?.isContentEditable || target?.matches?.('input, textarea, select')) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) {
+          const port = previewPorts.values().next().value;
+          try { port.postMessage({ type: 'RN_PREVIEW_SHORTCUT' }); }
+          catch (e) { previewPorts.delete(port); }
+        }
+        return;
+      }
+      if (isStoryDialog()) {
+        if (ev.key === 'Tab') {
+          const buttons = [...state.els.mOverlay.querySelectorAll('button')];
+          const index = buttons.indexOf(state.els.root.activeElement);
+          ev.preventDefault();
+          buttons[(index + (ev.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus();
+          return;
+        }
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          $('#rn-page-m-close', state.els.root).click();
+        }
+        return;
+      }
       if (stackState.open && !stackSuspended) {
         if (ev.key === 'Escape' || ev.key === 'Esc' || ev.keyCode === 27) {
           ev.preventDefault();
@@ -1771,26 +1887,17 @@
           closeStackView();
           return;
         }
-        if (ev.key === 'ArrowLeft') {
-          prevStackCard();
-          return;
-        }
-        if (ev.key === 'ArrowRight') {
-          nextStackCard('right');
-          return;
-        }
-        if (ev.key === ' ' || ev.key === 'Enter' || ev.key === 'ArrowDown') {
+        const focused = ev.composedPath()[0];
+        if (focused?.matches?.('input, textarea, select, [contenteditable]')) return;
+        if ((ev.key === ' ' || ev.key === 'Enter') &&
+            (focused === stackState.els.btnSponsor || focused?.matches?.('button:focus-visible'))) return;
+        const undo = (ev.metaKey || ev.ctrlKey) && (ev.key === 'z' || ev.key === 'Z');
+        if (ev.altKey || ev.shiftKey || (!undo && (ev.metaKey || ev.ctrlKey))) return;
+        if (handleStackShortcut(undo ? 'undo' : ev.key, ev.repeat)) {
           ev.preventDefault();
-          executeStackAction(state.settings.mode);
-          return;
+          ev.stopPropagation();
         }
-        const isMac = typeof navigator !== 'undefined' && (/Mac|iPhone|iPod|iPad/i.test(navigator.platform) || /Macintosh/i.test(navigator.userAgent));
-        const isUndoKey = (isMac ? ev.metaKey : ev.ctrlKey) && !ev.shiftKey && (ev.key === 'z' || ev.key === 'Z');
-        if (isUndoKey) {
-          ev.preventDefault();
-          undoRun({ undoType: 'single', mode: state.settings.mode });
-          return;
-        }
+        return;
       }
       if (ev.key !== 'Enter' && ev.key !== ' ') return;
       const badge = ev.target && ev.target.closest ? ev.target.closest('.rn-pick') : null;
@@ -1800,7 +1907,6 @@
     };
 
     window.addEventListener('keydown', onGlobalKeydown, true);
-    document.addEventListener('keydown', onGlobalKeydown, true);
 
     // 用户自主滚动浏览时，自动增量捕获新渲染的卡片并同步至侧边栏
     let scrollTimer = null;
@@ -1949,7 +2055,10 @@
       tag: 'all',
       explicitIds: null,
     },
-    sessionProcessed: 0,
+    sessionIds: new Set(),
+    roundSeen: new Set(),
+    roundRemoved: new Set(),
+    roundQuote: '',
   };
 
   try {
@@ -2042,10 +2151,12 @@
     }
 
     const reordered = getStackFilteredList();
+    resetStackRound();
     stackState.list = reordered;
     stackState.history = [];
     stackState.index = 0; // 切换排序模式后，从该排序的第一张开始浏览
     renderStackCard();
+    if (newMode === 'random') encounter('random');
     showToast(newMode === 'asc' ? '已切换为：按时间正序（从旧到新）' : (newMode === 'random' ? '已切换为：无重复随机洗牌回顾' : '已切换为：按时间倒序（最新优先）'));
   }
 
@@ -2099,11 +2210,20 @@
       return { ok: false, count: 0, reason: emptyMsg };
     }
 
+    resetStackRound();
     stackState.list = list;
+    farewell.remaining = 3;
+    const hour = new Date().getHours();
+    if (!nightShown && (hour >= 23 || hour < 5)) {
+      clearTimeout(nightTimer);
+      nightTimer = setTimeout(() => {
+        if (!stackState.roundQuote && stackState.list.length && encounter('night')) nightShown = true;
+      }, 4000);
+    }
     stackState.history = [];
     stackState.open = true;
     stackState.working = false;
-    stackState.sessionProcessed = 0;
+    stackState.sessionIds.clear();
 
     stackState.index = 0;
 
@@ -2140,16 +2260,31 @@
   }
 
   function closeStackView() {
+    stackState.els?.overlay?.querySelector('.rn-motion-picker')?.remove();
+    clearTimeout(nightTimer);
+    reviewEpoch++;
+    pendingStories.length = 0;
+    clearTimeout(dwellTimer);
+    lastDisplayed = null;
+    if (currentStory?.review || currentStory?.tier === 'visit') closeStory();
+    clearTimeout(farewellTimer);
+    const mark = stackState.els?.summary?.querySelector('.rn-round-mark');
+    if (mark) {
+      globalThis.RNOolo?.stopMotion(mark);
+      mark.replaceChildren();
+    }
+    previewFade?.cancel();
     if (stackSuspended) {
       resumeStackView();
     }
-    const processed = stackState.sessionProcessed || 0;
+    const processed = stackState.sessionIds.size;
     stackState.open = false;
     stackState.working = false;
-    stackState.sessionProcessed = 0;
+    stackState.sessionIds.clear();
     suspendedProgress = { index: -1, noteId: null };
     if (stackState.els && stackState.els.overlay) {
       stackState.els.overlay.classList.remove('rn-open');
+      stackState.els.overlay.querySelectorAll('.rn-farewell').forEach(layer => layer.remove());
     }
     // 恢复宿主容器为零尺寸，彻底避免阻挡页面底层交互
     if (state.els && state.els.host) {
@@ -2159,7 +2294,7 @@
     }
     refreshPageCards();
     if (processed >= 3) {
-      log('🎉 叠卡清理完成（共 ' + processed + ' 篇）！若帮到了你，欢迎请作者喝杯咖啡 ☕', 'ok', {
+      log('🎉 叠卡清理完成（共 ' + processed + ' 篇）！', 'ok', {
         isSponsor: true,
       });
     }
@@ -2169,6 +2304,8 @@
   function syncStackListToFilter(filterPatch) {
     if (!stackState.open) return;
 
+    const previousTag = stackState.filter.tag;
+    const previousKeyword = stackState.filter.keyword;
     if (filterPatch) {
       if (typeof filterPatch.keyword === 'string') {
         stackState.filter.keyword = filterPatch.keyword.trim();
@@ -2186,6 +2323,15 @@
 
     const currentNote = stackState.list[stackState.index];
     const filtered = getStackFilteredList();
+    // 侧栏会重复同步同一组 ID，不应打乱随机队列或跳过回顾卡。
+    const byId = new Map(filtered.map(note => [note.id, note]));
+    if (previousTag === stackState.filter.tag && previousKeyword === stackState.filter.keyword &&
+        filtered.length === stackState.list.length && stackState.list.every(note => byId.has(note.id))) {
+      stackState.list = stackState.list.map(note => byId.get(note.id));
+      renderStackCard();
+      return;
+    }
+    resetStackRound();
     stackState.list = filtered;
 
     if (filtered.length === 0) {
@@ -2204,11 +2350,6 @@
     stackState.index = targetIdx;
     renderStackCard();
   }
-
-  const SVG_HEART_FILLED = '<svg viewBox="0 0 24 24" width="22" height="22" fill="#ff2442"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
-  const SVG_HEART_OUTLINE = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z"/></svg>';
-  const SVG_STAR_FILLED = '<svg viewBox="0 0 24 24" width="22" height="22" fill="#ffb800"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>';
-  const SVG_STAR_OUTLINE = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z"/></svg>';
 
   function getNoteStatus(note, targetMode) {
     if (!note || !note.id) return { active: false, processed: true, liked: false, collected: false };
@@ -2247,20 +2388,177 @@
     }
   }
 
+  // A note counts when it first appears in the active deck, regardless of the decision.
+  const encounters = {
+    keep: ['nod', '嗯，我也舍不得。'],
+    fast: ['rush', '等等，我的眼睛！'],
+    linger: ['peek', '我也想看看。'],
+    back: ['rewind', '刚才那一篇？'],
+    undo: ['return', '接住了！'],
+    night: ['sleep', '再看一篇就睡？'],
+    random: ['stir', '下一站，去哪儿？'],
+    all: ['nod', '每一篇，都还喜欢。']
+  };
+  let nightTimer, dwellTimer, reviewEpoch = 0, lastDisplayed = null, quietUntil = 0, nightShown = false;
+  let backwards = 0, forwardTimes = [];
+  const kept = new Set();
+  const pendingStories = [];
+
+  function encounter(key, preview = false) {
+    const item = encounters[key];
+    if (!item || !stackState.open || stackSuspended) return false;
+    if (!preview && (state.stats.risk || currentStory || Date.now() < quietUntil || state.running || stackState.working ||
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)) return false;
+    if (!preview) quietUntil = Date.now() + 8000;
+    showPageMilestoneModal({ tier: 'visit', motion: item[0], title: item[1], desc: item[1], key }, 0);
+    return true;
+  }
+
+  function noteDisplayed(id) {
+    if (!stackState.open || stackSuspended || lastDisplayed === id) return;
+    lastDisplayed = id;
+    clearTimeout(dwellTimer);
+    dwellTimer = setTimeout(() => {
+      if (lastDisplayed === id && !document.hidden && !stackState.roundQuote) encounter('linger');
+    }, 12000);
+    const epoch = reviewEpoch;
+    Promise.resolve(chrome.runtime.sendMessage({ type: 'RN_RECORD_REVIEW', id })).then(result => {
+      if (!result?.total) return;
+      state.reviewTotal = Math.max(state.reviewTotal || 0, result.total);
+      if (stackState.roundQuote && stackState.els) {
+        stackState.els.summary.querySelector('.rn-review-total').textContent = '累计回顾 ' + result.total + ' 篇';
+      }
+      if (!result.fresh || !stackState.open || epoch !== reviewEpoch) return;
+      const story = C.REVIEW_MILESTONES.find(m => m.count === result.total);
+      if (story) {
+        clearTimeout(farewellTimer);
+        log('乌龙 · ' + story.title + ' · 累计回顾 ' + result.total + ' 篇笔记', 'ok');
+        if (currentStory && currentStory.tier !== 'visit') pendingStories.push(story);
+        else showPageMilestoneModal(story, story.count);
+      }
+    }).catch(() => {});
+  }
+
+  function keepCurrentCard() {
+    backwards = 0;
+    const id = stackState.list[stackState.index]?.id;
+    if (kept.has(id)) return;
+    kept.add(id);
+    const now = Date.now();
+    forwardTimes = forwardTimes.filter(time => now - time < 2000);
+    forwardTimes.push(now);
+    if (kept.size % 10 === 0 && stackState.index < stackState.list.length - 1) {
+      if (currentStory?.tier === 'visit') closeStory();
+      quietUntil = 0;
+      encounter('keep');
+    }
+    else if (forwardTimes.length >= 3 && encounter('fast')) forwardTimes = [];
+  }
+
+  const roundMotions = ['album', 'glasses', 'scope', 'cinema'];
+  function playRoundMotion(mark, index) {
+    mark.dataset.index = index;
+    globalThis.RNOolo?.perform(mark, roundMotions[index]);
+  }
+
+  function resetStackRound() {
+    if (currentStory?.tier === 'visit') closeStory();
+    kept.clear();
+    backwards = 0;
+    forwardTimes = [];
+    lastDisplayed = null;
+    clearTimeout(dwellTimer);
+    stackState.roundSeen.clear();
+    stackState.roundRemoved.clear();
+    stackState.roundQuote = '';
+    stackState.history = [];
+  }
+
+  function finishStackRound() {
+    // 筛选后可能从列表中途开始，优先补看还没浏览的笔记。
+    const unseen = stackState.list.findIndex(note => !stackState.roundSeen.has(note.id));
+    if (unseen >= 0) {
+      stackState.index = unseen;
+      return;
+    }
+    clearTimeout(dwellTimer);
+    const allKept = !stackState.roundRemoved.size;
+    stackState.roundQuote = allKept ? '看来以前的我，眼光不错。' : C.getEmotionQuote('roundEnd');
+    if (currentStory?.tier === 'visit') closeStory();
+    stackState.els.overlay.focus();
+  }
+
+  function startNextStackRound() {
+    if (!stackState.roundQuote || state.running || stackState.working) return;
+    resetStackRound();
+    if (stackState.randomMode) stackState.list = shuffleList(stackState.list);
+    stackState.index = 0;
+    renderStackCard();
+    stackState.els.overlay.focus();
+  }
+
   function renderStackCard() {
+    previewFade?.cancel();
     if (!stackState.els) return;
     const total = stackState.list.length;
+    const { btnSponsor, sponsorCode } = stackState.els;
+    const completed = total === 0 && stackState.sessionIds.size > 0;
+    const { cardMain, btnUndo } = stackState.els;
+    cardMain.classList.toggle('rn-stack-empty', total === 0);
+    const { summary, deck, actions, counter } = stackState.els;
+    const reviewing = !!stackState.roundQuote && total > 0;
+    if (!reviewing && !summary.hidden) {
+      const mark = summary.querySelector('.rn-round-mark');
+      globalThis.RNOolo?.stopMotion(mark);
+      mark.replaceChildren();
+    }
+    summary.hidden = !reviewing;
+    deck.hidden = reviewing;
+    actions.hidden = reviewing || total === 0;
+    const latest = C.findUndoTarget(state.history, state.settings.mode);
+    const target = latest?.type === 'single' ? latest : null;
+    btnUndo.disabled = !target || state.running || stackState.working;
+    btnUndo.title = target ? '撤销：' + (target.title || '上次操作') : '暂无可撤销的单篇操作';
+    btnSponsor.hidden = !completed;
+    if (!completed) sponsorCode.hidden = true;
+
+    if (reviewing) {
+      const mark = summary.querySelector('.rn-round-mark');
+      if (!mark.firstElementChild) {
+        playRoundMotion(mark, 0);
+        if (!stackState.roundRemoved.size) summary.classList.add('rn-all-kept');
+        else summary.classList.remove('rn-all-kept');
+      }
+      const removed = stackState.roundRemoved.size;
+      summary.querySelector('h2').textContent = removed ? '又认识了一次过去的自己。' : '每一篇，都还喜欢。';
+      const viewed = stackState.roundSeen.size;
+      const verb = state.settings.mode === 'unlike' ? '取消点赞' : '取消收藏';
+      counter.textContent = '';
+      counter.removeAttribute('title');
+      stackState.els.roundCount.textContent = '浏览了 ' + viewed + ' 篇笔记';
+      stackState.els.roundStats.textContent = '保留 ' + (viewed - removed) + ' 篇 · ' + verb + ' ' + removed + ' 篇';
+      stackState.els.roundMessage.textContent = stackState.roundQuote;
+      const totalLabel = summary.querySelector('.rn-review-total');
+      totalLabel.textContent = state.reviewTotal ? '累计回顾 ' + state.reviewTotal + ' 篇' : '';
+      return;
+    }
 
     // 当筛选结果为空时的提示卡片，保持叠卡不崩溃并明确指示原因
     if (total === 0) {
-      stackState.els.counter.textContent = '第 0 / 0 篇';
+      stackState.els.counter.removeAttribute('title');
+      stackState.els.counter.textContent = completed ? '' : '0 / 0 篇';
       stackState.els.img.removeAttribute('src');
       stackState.els.img.style.display = 'none';
-      stackState.els.empty.textContent = '🎉';
-      stackState.els.empty.style.display = 'block';
-      stackState.els.status.textContent = '已无待处理笔记';
-      stackState.els.status.classList.remove('rn-pill-done');
+      if (completed && globalThis.RNOolo) {
+        const empty = stackState.els.empty;
+        if (!empty.querySelector('.rn-motion')) globalThis.RNOolo.perform(empty, 'sendoff');
+      } else {
+        stackState.els.empty.textContent = completed ? '✓' : '—';
+      }
+      stackState.els.empty.style.display = sponsorCode.hidden ? 'block' : 'none';
+      stackState.els.status.hidden = true;
       if (stackState.els.coverBox) stackState.els.coverBox.removeAttribute('title');
+      stackState.els.title.removeAttribute('title');
 
       let hintReason = '';
       if (stackState.filter && stackState.filter.tag && stackState.filter.tag !== 'all') {
@@ -2270,33 +2568,28 @@
         hintReason += (hintReason ? ' + ' : '') + '搜索「' + stackState.filter.keyword + '」';
       }
 
-      if (stackState.sessionProcessed > 0) {
-        stackState.els.title.textContent = '🎉 连续清理完成！已处理 ' + stackState.sessionProcessed + ' 篇笔记';
-        stackState.els.author.textContent = '若帮到了你，欢迎请作者喝杯咖啡 ☕';
+      if (completed) {
+        stackState.els.title.textContent = stackState.roundRemoved.size && stackState.roundRemoved.size === stackState.roundSeen.size
+          ? '给下一次心动留点位置。' : '本轮整理完成';
+        stackState.els.author.textContent = sponsorCode.hidden
+          ? (state.settings.mode === 'unlike' ? '已取消点赞 ' : '已取消收藏 ') + stackState.sessionIds.size + ' 篇'
+          : '微信扫一扫，感谢你的支持';
+        btnSponsor.textContent = sponsorCode.hidden ? '请作者喝杯乌龙茶' : '收起赞赏码';
+        btnSponsor.setAttribute('aria-expanded', String(!sponsorCode.hidden));
       } else {
         stackState.els.title.textContent = hintReason
           ? '当前' + hintReason + '下笔记已全部处理完成'
           : '当前模式下已无待处理笔记';
-        stackState.els.author.textContent = '可在右侧侧边栏切换 Tab、Tag 标签或修改搜索词';
+        stackState.els.author.textContent = '可在侧栏切换标签或修改搜索词';
       }
       stackState.els.id.textContent = '';
       stackState.els.btnPrev.disabled = true;
       stackState.els.btnNext.disabled = true;
       const actionBtn = stackState.els.btnAction || stackState.els.btnCollect || stackState.els.btnLike;
       if (actionBtn) actionBtn.disabled = true;
-      if (stackState.els.layer1) stackState.els.layer1.style.display = 'none';
-      if (stackState.els.layer2) stackState.els.layer2.style.display = 'none';
+      stackState.els.layer1.hidden = true;
+      stackState.els.layer2.hidden = true;
 
-      if (stackState.els.btnUndo) {
-        const lastStackUndo = C.findUndoTarget(state.history, state.settings.mode);
-        const canUndo = !!(lastStackUndo && lastStackUndo.type === 'single' && !state.running);
-        stackState.els.btnUndo.disabled = !canUndo;
-        if (canUndo && lastStackUndo.title) {
-          stackState.els.btnUndo.title = '撤销刚才处理的笔记：「' + lastStackUndo.title + '」';
-        } else {
-          stackState.els.btnUndo.title = '当前无刚划走/处理的单篇笔记可撤销';
-        }
-      }
       return;
     }
 
@@ -2306,6 +2599,9 @@
     const idx = stackState.index;
     const note = stackState.list[idx];
 
+    stackState.roundSeen.add(note.id);
+    noteDisplayed(note.id);
+
     // 更新序号指示（带上当前筛选的 Tag 或搜索词）
     let filterHint = '';
     if (stackState.filter && stackState.filter.tag && stackState.filter.tag !== 'all') {
@@ -2314,11 +2610,16 @@
       filterHint = ' · "' + stackState.filter.keyword + '"';
     }
 
-    stackState.els.counter.textContent = '第 ' + (idx + 1) + ' / ' + total + ' 篇' + filterHint;
+    stackState.els.counter.textContent = (idx + 1) + ' / ' + total + ' 篇' + filterHint;
+    stackState.els.counter.title = stackState.els.counter.textContent +
+      (localBuild ? ' · 双击预览离场动画 · Alt/Option 单击选择全部动画' : '');
+    cardMain.style.setProperty('--position', ((idx + 1) / total * 100) + '%');
 
-    // 更新大图封面
+    // 筛选后仍是同一张封面时保留已加载的图片。
     if (note.cover) {
-      stackState.els.img.src = note.cover;
+      if (stackState.els.img.getAttribute('src') !== note.cover) {
+        stackState.els.img.src = note.cover;
+      }
       stackState.els.img.style.display = 'block';
       stackState.els.empty.style.display = 'none';
     } else {
@@ -2350,123 +2651,40 @@
     }
     stackState.els.author.textContent = note.author ? ('@' + note.author) : '';
     const aiTag = state.aiTags && state.aiTags[note.id];
-    stackState.els.id.textContent = C.normalizeAiLabel(aiTag?.label) || (note.id ? ('ID: ' + note.id) : '');
+    stackState.els.id.textContent = C.normalizeAiLabel(aiTag?.label) || '';
 
     // 状态判定与单模式专属展示
     const curMode = state.settings.mode;
     const st = getNoteStatus(note, curMode);
 
-    if (curMode === 'unlike') {
-      if (st.processed || !st.active) {
-        stackState.els.status.textContent = '已取消点赞';
-        stackState.els.status.classList.add('rn-pill-done');
-      } else {
-        stackState.els.status.textContent = '已点赞 ❤️';
-        stackState.els.status.classList.remove('rn-pill-done');
-      }
-    } else {
-      if (st.processed || !st.active) {
-        stackState.els.status.textContent = '已取消收藏';
-        stackState.els.status.classList.add('rn-pill-done');
-      } else {
-        stackState.els.status.textContent = '已收藏 ⭐';
-        stackState.els.status.classList.remove('rn-pill-done');
-      }
-    }
+    stackState.els.status.hidden = !noteUrl;
 
-    // 更新导航按钮状态
-    if (stackState.randomMode) {
-      stackState.els.btnPrev.disabled = (!stackState.history || stackState.history.length === 0) && idx <= 0;
-      stackState.els.btnNext.disabled = total <= 1;
-      const isRoundEnd = idx >= total - 1 && total > 1;
-      stackState.els.btnNext.innerHTML = (isRoundEnd ? '新一轮洗牌' : '随机下一个') + ' <span>→</span>';
-      stackState.els.btnNext.title = isRoundEnd ? '本轮已全部回顾完成，点击开启新一轮随机洗牌' : '下一个随机回顾 (快捷键: →)';
-    } else {
-      stackState.els.btnPrev.disabled = idx <= 0;
-      stackState.els.btnNext.disabled = idx >= total - 1;
-      stackState.els.btnNext.innerHTML = '下一个 <span>→</span>';
-      stackState.els.btnNext.title = '下一张 (快捷键: →)';
-    }
+    const atEnd = idx === total - 1;
+    stackState.els.btnPrev.disabled = idx <= 0 && !stackState.history.length;
+    stackState.els.btnNext.disabled = stackState.working;
+    stackState.els.btnNext.textContent = atEnd ? '完成回顾 →' : (stackState.randomMode ? '随机下一篇 →' : '下一篇 →');
+    stackState.els.btnNext.title = atEnd ? '查看本轮回顾（→）' : '下一篇（→）';
 
-    // 更新单动作专属操作按钮（取消点赞 / 取消收藏），明确在按钮上直观展示快捷键 Space
-    const actionBtn = stackState.els.btnAction || stackState.els.btnCollect || stackState.els.btnLike;
-    if (actionBtn) {
-      actionBtn.disabled = stackState.working || st.processed || !st.active;
-      if (curMode === 'unlike') {
-        actionBtn.className = 'rn-stack-action-btn rn-btn-unlike';
-        if (st.processed || !st.active) {
-          actionBtn.innerHTML = SVG_HEART_OUTLINE + '<span>已取消点赞</span>';
-          actionBtn.title = '该笔记已取消点赞';
-        } else {
-          actionBtn.innerHTML = SVG_HEART_FILLED + '<span>取消点赞</span><kbd class="rn-stack-kbd">Space</kbd>';
-          actionBtn.title = '取消点赞 (快捷键: 空格 Space / 回车 Enter / 方向键下 ↓)';
-        }
-      } else {
-        actionBtn.className = 'rn-stack-action-btn rn-btn-uncollect';
-        if (st.processed || !st.active) {
-          actionBtn.innerHTML = SVG_STAR_OUTLINE + '<span>已取消收藏</span>';
-          actionBtn.title = '该笔记已取消收藏';
-        } else {
-          actionBtn.innerHTML = SVG_STAR_FILLED + '<span>取消收藏</span><kbd class="rn-stack-kbd">Space</kbd>';
-          actionBtn.title = '取消收藏 (快捷键: 空格 Space / 回车 Enter / 方向键下 ↓)';
-        }
-      }
-    }
+    const action = stackState.els.btnAction;
+    const label = curMode === 'unlike' ? '取消点赞' : '取消收藏';
+    const done = st.processed || !st.active;
+    action.disabled = stackState.working || state.running || done;
+    action.title = label + '（空格 / 回车 / ↓）';
+    action.setAttribute('aria-label', (done ? '已' : '') + label);
+    action.innerHTML = done ? '已' + label : label + '<kbd class="rn-stack-kbd">Space</kbd>';
 
-    // 更新叠卡顶部撤销按钮状态（仅在有刚才取消的单篇笔记时高亮激活）
-    if (stackState.els.btnUndo) {
-      const lastStackUndo = C.findUndoTarget(state.history, state.settings.mode);
-      const canUndo = !!(lastStackUndo && lastStackUndo.type === 'single' && !state.running);
-      stackState.els.btnUndo.disabled = !canUndo;
-      if (canUndo && lastStackUndo.title) {
-        stackState.els.btnUndo.title = '撤销刚才处理的笔记：「' + lastStackUndo.title + '」';
-      } else {
-        stackState.els.btnUndo.title = '当前无刚划走/处理的单篇笔记可撤销';
-      }
-    }
-
-    // 参差错落下层卡片视觉呈现
-    const nextIdx1 = stackState.randomMode ? (idx + 1) % total : idx + 1;
-    const nextIdx2 = stackState.randomMode ? (idx + 2) % total : idx + 2;
-
-    if (stackState.els.layer1) {
-      if (total >= 2 && stackState.list[nextIdx1] && nextIdx1 !== idx) {
-        const next1 = stackState.list[nextIdx1];
-        stackState.els.layer1.style.display = 'block';
-        if (next1.cover) {
-          stackState.els.layer1.style.backgroundImage = 'linear-gradient(rgba(26,26,36,0.65), rgba(26,26,36,0.88)), url(' + next1.cover + ')';
-        } else {
-          stackState.els.layer1.style.backgroundImage = 'none';
-        }
-      } else {
-        stackState.els.layer1.style.display = 'none';
-      }
-    }
-
-    if (stackState.els.layer2) {
-      if (total >= 3 && stackState.list[nextIdx2] && nextIdx2 !== idx) {
-        const next2 = stackState.list[nextIdx2];
-        stackState.els.layer2.style.display = 'block';
-        if (next2.cover) {
-          stackState.els.layer2.style.backgroundImage = 'linear-gradient(rgba(20,20,28,0.7), rgba(20,20,28,0.92)), url(' + next2.cover + ')';
-        } else {
-          stackState.els.layer2.style.backgroundImage = 'none';
-        }
-      } else {
-        stackState.els.layer2.style.display = 'none';
-      }
-    }
+    // 背层只表示后续张数，避免额外加载两张封面。
+    stackState.els.layer1.hidden = total < 2 || (!stackState.randomMode && idx + 1 >= total);
+    stackState.els.layer2.hidden = total < 3 || (!stackState.randomMode && idx + 2 >= total);
   }
 
   function nextStackCard(direction) {
-    if (stackState.animating) return;
-    const total = stackState.list.length;
-    if (total <= 1) {
-      showToast('当前只有 1 篇笔记');
-      return;
-    }
-    if (!stackState.randomMode && stackState.index >= total - 1) {
-      showToast('已是最后一张笔记');
+    if (stackState.animating || stackState.working || !stackState.list.length) return;
+    if (stackState.roundQuote) return startNextStackRound();
+    keepCurrentCard();
+    if (stackState.index === stackState.list.length - 1) {
+      finishStackRound();
+      renderStackCard();
       return;
     }
 
@@ -2490,16 +2708,7 @@
       if (stackState.history.length > 100) stackState.history.shift();
     }
 
-    // 2. 计算下一张索引（随机回顾模式采用无放回洗牌队列，本轮绝不重复）
-    if (stackState.index < total - 1) {
-      stackState.index++;
-    } else if (stackState.randomMode && total > 1) {
-      // 本轮已全部看完了：重新洗牌开启新一轮，保证下轮也不重复
-      stackState.list = shuffleList(stackState.list);
-      stackState.index = 0;
-      const roundMsg = (C && C.getEmotionQuote) ? C.getEmotionQuote('roundEnd') : ('🎉 本轮 ' + total + ' 篇已全部回顾完毕，已为您开启新一轮随机洗牌');
-      showToast(roundMsg);
-    }
+    stackState.index++;
     renderStackCard();
 
     // 3. 让克隆的旧卡片朝左侧平滑甩出并渐隐
@@ -2513,7 +2722,7 @@
   }
 
   function prevStackCard() {
-    if (stackState.animating) return;
+    if (stackState.animating || stackState.roundQuote || stackState.working) return;
     const total = stackState.list.length;
     if (total === 0) return;
 
@@ -2544,6 +2753,8 @@
 
     // 2. 渲染上一篇卡片的内容
     stackState.index = targetIdx;
+    if (++backwards === 2) { encounter('back'); backwards = 0; }
+    forwardTimes = [];
     renderStackCard();
 
     // 3. 强制重绘，锁定左侧起始帧
@@ -2561,25 +2772,224 @@
     }, 320);
   }
 
+  const localBuild = !chrome.runtime.getManifest?.().update_url;
+  let farewellTimer;
+  function previewSequence(effect = 'all') {
+    clearTimeout(farewellTimer);
+    const effects = effect === 'all' ? farewellEffects.slice() : [effect];
+    const current = stackState.list[stackState.index];
+    function next() {
+      const result = previewFarewell(effects.shift());
+      if (!result.ok) showToast(result.reason);
+      else if (effects.length) {
+        farewellTimer = setTimeout(() => {
+          if (stackState.open && stackState.list[stackState.index] === current) next();
+        }, 1250);
+      }
+      return result;
+    }
+    return next();
+  }
+  // DevTools can also use the extension's isolated content-script context.
+  if (localBuild) globalThis.previewFarewell = previewSequence;
+  function toggleMotionPicker() {
+    const overlay = stackState.els.overlay;
+    const existing = overlay.querySelector('.rn-motion-picker');
+    if (existing) { existing.remove(); return; }
+    const picker = document.createElement('select');
+    picker.className = 'rn-motion-picker';
+    picker.setAttribute('aria-label', '预览乌龙动画');
+    picker.add(new Option('选择动画 · 仅预览', ''));
+    for (const [prefix, name, list] of [
+      ['review-', '回顾', C.REVIEW_MILESTONES], ['clean-', '整理', C.MILESTONES]
+    ]) {
+      for (const m of list) picker.add(new Option(name + ' · ' + m.count + ' 篇 · ' + m.title, prefix + m.count));
+    }
+    const names = ['连续保留', '快速翻阅', '长时间停留', '连续返回', '撤销', '深夜', '随机', '全部保留'];
+    Object.keys(encounters).forEach((key, i) => picker.add(new Option('偶遇 · ' + names[i], key)));
+    farewellEffects.forEach((key, i) => picker.add(new Option('离场 · ' + ['纸飞机', '落叶', '光点', '旧照片'][i], key)));
+    picker.add(new Option('关闭预览入口', 'close'));
+    picker.onchange = () => {
+      if (picker.value === 'close') { picker.remove(); overlay.focus(); return; }
+      if (!picker.value) return;
+      const result = previewOolo(picker.value);
+      if (result.reason) showToast(result.reason);
+      picker.selectedIndex = 0;
+      overlay.focus();
+    };
+    overlay.appendChild(picker);
+    picker.focus();
+  }
+
+  function previewOolo(scene) {
+    if (!localBuild) return { ok: false, reason: '仅本地开发版支持' };
+    if (scene == null) return { ok: true, scenes: [
+      ...C.REVIEW_MILESTONES.map(m => 'review-' + m.count),
+      ...C.MILESTONES.map(m => 'clean-' + m.count),
+      ...Object.keys(encounters), ...farewellEffects
+    ] };
+    const story = C.REVIEW_MILESTONES.find(m => scene === 'review-' + m.count) ||
+      C.MILESTONES.find(m => scene === 'clean-' + m.count);
+    if (story) {
+      showPageMilestoneModal(story, story.count);
+      return { ok: true };
+    }
+    if (!stackState.open || stackState.working || state.running) return { ok: false, reason: '请先打开叠卡并等待操作结束' };
+    closeStory();
+    if (farewellEffects.includes(scene)) return previewSequence(scene);
+    if (Object.hasOwn(encounters, scene)) return { ok: encounter(scene, true) };
+    return { ok: false, reason: '请运行 previewOolo() 查看可用场景' };
+  }
+  if (localBuild) globalThis.previewOolo = previewOolo;
+
+  const farewellEffects = ['plane', 'leaves', 'lights', 'photo'];
+  // Opening a deck resets the first guarantee. Keep a deferred effect and the
+  // last visible one across deck changes on this page, including after undo.
+  const farewell = { remaining: 3, last: null, pending: null };
+
+  function chooseFarewell(milestone) {
+    let effect = farewell.pending;
+    if (!effect) {
+      farewell.remaining--;
+      if (farewell.remaining > 0 && Math.random() >= .25) return null;
+      const choices = farewellEffects.filter(name => name !== farewell.last);
+      effect = choices[Math.floor(Math.random() * choices.length)];
+    }
+    if (milestone || isStoryDialog() || currentStory?.review) {
+      farewell.pending = effect;
+      return null;
+    }
+    farewell.pending = null;
+    farewell.remaining = 6;
+    farewell.last = effect;
+    return effect;
+  }
+
+  let previewFade;
+  function previewFarewell(effect) {
+    if (!farewellEffects.includes(effect)) return { ok: false, reason: '可选动效：' + farewellEffects.join('、') };
+    if (!stackState.open || stackSuspended || !stackState.list.length || stackState.roundQuote) {
+      return { ok: false, reason: '请先打开叠卡浏览，停在任意一篇笔记上' };
+    }
+    if (stackState.working || stackState.animating || state.running) {
+      return { ok: false, reason: '请等待当前操作完成' };
+    }
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      return { ok: false, reason: '系统已开启减少动态效果，叠卡动画已关闭' };
+    }
+    const { cardMain, deck, overlay } = stackState.els;
+    overlay.querySelectorAll('.rn-farewell').forEach(layer => layer.remove());
+    previewFade?.cancel();
+    // Fade the original back in without advancing the deck or submitting a write.
+    playFarewell(copyFarewellCard(cardMain), deck, overlay, effect);
+    previewFade = cardMain.animate([{ opacity: 0 }, { opacity: 0, offset: .72 }, { opacity: 1 }], 810);
+    return { ok: true, effect };
+  }
+
+  function copyFarewellCard(card) {
+    const ghost = card.cloneNode(true);
+    ghost.removeAttribute('id');
+    ghost.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
+    return ghost;
+  }
+
+  function playFarewell(ghost, deck, overlay, forcedEffect, removal) {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    ghost.inert = true;
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.classList.remove('rn-enter-active', 'rn-entering-from-left');
+    const eligible = removal?.mode === 'uncollect' && ghost.animate;
+    const effect = forcedEffect || (eligible ? chooseFarewell(removal.milestone) : null);
+    if (!effect || !ghost.animate) {
+      ghost.classList.add('rn-card-ghost');
+      deck.appendChild(ghost);
+      void ghost.offsetWidth;
+      ghost.classList.add('rn-ghost-fly-out');
+      setTimeout(() => ghost.remove(), 280);
+      return;
+    }
+
+    // Freeze the old deck bounds before the summary or empty state changes layout.
+    const rect = deck.getBoundingClientRect();
+    const layer = document.createElement('div');
+    layer.className = 'rn-farewell';
+    layer.dataset.effect = effect;
+    layer.inert = true;
+    layer.setAttribute('aria-hidden', 'true');
+    const stage = document.createElement('div');
+    Object.assign(stage.style, { position: 'absolute', left: rect.left + 'px',
+      top: rect.top + 'px', width: rect.width + 'px', height: rect.height + 'px' });
+    layer.appendChild(stage);
+    stage.appendChild(ghost);
+    overlay.appendChild(layer);
+    setTimeout(() => layer.remove(), 850);
+    const play = (node, frames, duration, delay = 0) => node.animate(frames,
+      { duration, delay, fill: 'both', easing: 'cubic-bezier(.22,.65,.45,1)' });
+    if (effect === 'photo') {
+      ghost.style.border = '8px solid #fffaf0';
+      play(ghost, [
+        { transform: 'perspective(700px) rotate(0deg)' },
+        { transform: 'perspective(700px) translate(8%,-5%) rotate(8deg) rotateY(-18deg)', offset: .28 },
+        { transform: 'perspective(700px) translate(-45%,3%) rotate(-13deg) rotateY(25deg)', opacity: .9, offset: .65 },
+        { transform: 'perspective(700px) translate(-135%,-32%) rotate(-32deg) rotateY(-38deg)', opacity: 0 }
+      ], 640);
+      return;
+    }
+    if (effect === 'plane') {
+      play(ghost, [
+        { clipPath: 'polygon(0 0,100% 0,100% 100%,0 100%)', transform: 'scale(1)' },
+        { clipPath: 'polygon(0 28%,100% 0,52% 100%,38% 56%)', transform: 'scale(.48) rotate(8deg)', opacity: 1, offset: .68 },
+        { clipPath: 'polygon(0 28%,100% 0,52% 100%,38% 56%)', transform: 'scale(.29)', opacity: 0 }
+      ], 310);
+      const plane = document.createElement('div');
+      plane.className = 'rn-paper-plane';
+      plane.innerHTML = '<svg viewBox="0 0 100 100"><path fill="#fffdf5" d="M0 28 100 0 52 100 38 56Z"/><path fill="#98acc1" d="M38 56 100 0 33 79Z"/><path fill="#d1deea" d="M100 0 33 79 52 100Z"/><path fill="#536986" d="M33 79 40 67 44 71Z"/></svg>';
+      stage.appendChild(plane);
+      play(plane, [
+        { transform: 'scale(1.3)', opacity: 0 },
+        { transform: 'translate(0,8%) rotate(12deg)', opacity: 1, offset: .2 },
+        { transform: 'translate(85%,-20%) rotate(24deg)', opacity: 1, offset: .56 },
+        { transform: 'translate(270%,-230%) rotate(-14deg) scale(.35)', opacity: 0 }
+      ], 580, 135);
+      return;
+    }
+    const leaf = effect === 'leaves';
+    play(ghost, [{ opacity: 1 }, { transform: 'scale(.84) rotate(-4deg)', opacity: 0 }], 265);
+    const colors = leaf ? ['#d78838', '#e8b958', '#849f62'] : ['#ffe7a0', '#fff9ef', '#ffb963'];
+    const count = leaf ? 7 : 28;
+    for (let i = 0; i < count; i++) {
+      const bit = document.createElement('i');
+      const angle = i * 2.4;
+      const x = Math.cos(angle), y = Math.sin(angle);
+      const size = leaf ? 17 + i % 4 * 4 : 4 + i % 5;
+      Object.assign(bit.style, { left: (48 + 31 * x) + '%', top: (42 + 28 * y) + '%',
+        width: size + 'px', height: (leaf ? size * .58 : size) + 'px',
+        background: colors[i % 3], color: colors[i % 3] });
+      stage.appendChild(bit);
+      play(bit, [
+        { transform: 'scale(0)', opacity: 0 },
+        { transform: 'translate(' + x * 30 + 'px,-18px) rotate(' + i * 53 + 'deg)', opacity: 1, offset: .32 },
+        { transform: 'translate(' + (leaf ? -80 + x * 64 : x * 112) + 'px,' +
+          (leaf ? 125 + y * 60 : y * 120 - 42) + 'px) rotate(' + (i * 53 + 155) + 'deg) scale(.35)', opacity: 0 }
+      ], leaf ? 660 : 500, 35 + i % 6 * 20);
+    }
+  }
+
   /** 处理叠卡中笔记已被取消/处理后的平滑飞离与列表剔除 */
-  function handleCardProcessedFlyOut(processedNoteId) {
+  function handleCardProcessedFlyOut(processedNoteId, removal) {
     if (!stackState.open) return;
     const cardMain = stackState.els && stackState.els.cardMain;
     const deck = stackState.els && (stackState.els.deck || (cardMain && cardMain.parentElement));
 
     // 幽灵卡片平滑向左甩出动画
     if (cardMain && deck) {
-      const ghost = cardMain.cloneNode(true);
-      ghost.removeAttribute('id');
-      const childIds = ghost.querySelectorAll('[id]');
-      for (let i = 0; i < childIds.length; i++) childIds[i].removeAttribute('id');
-      ghost.classList.add('rn-card-ghost');
-      deck.appendChild(ghost);
-      void ghost.offsetWidth;
-      ghost.classList.add('rn-ghost-fly-out');
-      setTimeout(function () {
-        if (ghost && ghost.parentNode) ghost.parentNode.removeChild(ghost);
-      }, 280);
+      const ghost = copyFarewellCard(cardMain);
+      try {
+        playFarewell(ghost, deck, stackState.els.overlay, null, removal);
+      } catch (error) {
+        ghost.remove();
+        console.warn('叠卡离场动画未能播放', error);
+      }
     }
 
     // 从叠卡列表彻底剔除已处理的笔记，确保不论在列表还是叠卡都不再出现
@@ -2590,25 +3000,26 @@
       stackState.history = stackState.history.filter(function (histId) { return histId !== processedNoteId; });
     }
 
+    kept.clear();
+    backwards = 0;
+    forwardTimes = [];
+    clearTimeout(dwellTimer);
+    stackState.roundRemoved.add(processedNoteId);
+    stackState.roundSeen.add(processedNoteId);
     const newTotal = stackState.list.length;
-    if (newTotal === 0) {
+    if (!newTotal) {
       stackState.index = 0;
     } else if (stackState.index >= newTotal) {
-      if (stackState.randomMode && newTotal > 1) {
-        stackState.list = shuffleList(stackState.list);
-        stackState.index = 0;
-        const roundMsg = (C && C.getEmotionQuote) ? C.getEmotionQuote('roundEnd') : '🎉 本轮已全部回顾完毕，已为您开启新一轮随机洗牌';
-        showToast(roundMsg);
-      } else {
-        stackState.index = newTotal - 1;
-      }
+      stackState.index = newTotal - 1;
+      finishStackRound();
     }
 
     renderStackCard();
   }
 
   async function toggleStackAction(type) {
-    if (stackState.working) return;
+    if (stackState.roundQuote || stackState.working || state.running) return;
+    if (currentStory?.tier === 'visit') closeStory();
     const note = stackState.list[stackState.index];
     if (!note || !note.id) return;
 
@@ -2667,36 +3078,24 @@
               title: titleOf(note),
               mode: 'unlike',
             });
-            stackState.sessionProcessed = (stackState.sessionProcessed || 0) + 1;
-            state.lifetimeCleaned = (state.lifetimeCleaned || 0) + 1;
-            const prevCleaned = Math.max(0, state.lifetimeCleaned - 1);
-            const milestone = C.checkMilestone(prevCleaned, state.lifetimeCleaned, state.unlockedMilestones);
-            quietly(chrome.storage.local.set({ [KEY_LIFETIME]: state.lifetimeCleaned }));
-            if (milestone) {
-              state.unlockedMilestones.push(milestone.count);
-              quietly(chrome.storage.local.set({ [KEY_UNLOCKED_MILESTONES]: state.unlockedMilestones }));
-              quietly(chrome.runtime.sendMessage({
-                type: 'RN_MILESTONE_UNLOCKED',
-                milestone: milestone,
-                lifetime: state.lifetimeCleaned,
-              }));
-              showPageMilestoneModal(milestone, state.lifetimeCleaned);
-            } else if (stackState.sessionProcessed % 10 === 0) {
-              showToast('🎉 已连续清理 ' + stackState.sessionProcessed + ' 篇！生活轻盈了一点点 ✨');
-            } else {
+            stackState.sessionIds.add(note.id);
+            const previous = state.lifetimeCleaned;
+            updateCount(mode, note.id);
+            const milestone = settleMilestones(previous);
+            if (!milestone && stackState.list.length > 1) {
               showToast('已取消点赞');
             }
 
             // 核心：处理过的笔记在叠卡与列表中剔除
             if (stackState.autoAdvance) {
-              handleCardProcessedFlyOut(note.id);
+              handleCardProcessedFlyOut(note.id, { mode, milestone });
             } else {
               renderStackCard();
             }
           } else {
             note._liked = true;
             unmarkProcessed('unlike', note.id);
-            stackState.sessionProcessed = Math.max(0, (stackState.sessionProcessed || 0) - 1);
+            stackState.sessionIds.delete(note.id);
             log('已重新点赞：' + titleOf(note), 'ok');
             showToast('已点赞 ❤️');
           }
@@ -2766,36 +3165,24 @@
               title: titleOf(note),
               mode: 'uncollect',
             });
-            stackState.sessionProcessed = (stackState.sessionProcessed || 0) + 1;
-            state.lifetimeCleaned = (state.lifetimeCleaned || 0) + 1;
-            const prevCleaned = Math.max(0, state.lifetimeCleaned - 1);
-            const milestone = C.checkMilestone(prevCleaned, state.lifetimeCleaned, state.unlockedMilestones);
-            quietly(chrome.storage.local.set({ [KEY_LIFETIME]: state.lifetimeCleaned }));
-            if (milestone) {
-              state.unlockedMilestones.push(milestone.count);
-              quietly(chrome.storage.local.set({ [KEY_UNLOCKED_MILESTONES]: state.unlockedMilestones }));
-              quietly(chrome.runtime.sendMessage({
-                type: 'RN_MILESTONE_UNLOCKED',
-                milestone: milestone,
-                lifetime: state.lifetimeCleaned,
-              }));
-              showPageMilestoneModal(milestone, state.lifetimeCleaned);
-            } else if (stackState.sessionProcessed % 10 === 0) {
-              showToast('🎉 已连续清理 ' + stackState.sessionProcessed + ' 篇！生活轻盈了一点点 ✨');
-            } else {
+            stackState.sessionIds.add(note.id);
+            const previous = state.lifetimeCleaned;
+            updateCount(mode, note.id);
+            const milestone = settleMilestones(previous);
+            if (!milestone && stackState.list.length > 1) {
               showToast('已取消收藏');
             }
 
             // 核心：处理过的笔记在叠卡与列表中剔除
             if (stackState.autoAdvance) {
-              handleCardProcessedFlyOut(note.id);
+              handleCardProcessedFlyOut(note.id, { mode, milestone });
             } else {
               renderStackCard();
             }
           } else {
             note._collected = true;
             unmarkProcessed('uncollect', note.id);
-            stackState.sessionProcessed = Math.max(0, (stackState.sessionProcessed || 0) - 1);
+            stackState.sessionIds.delete(note.id);
             log('已重新收藏：' + titleOf(note), 'ok');
             showToast('已收藏 ⭐');
           }
@@ -2817,6 +3204,35 @@
     }
   }
 
+  // 网页和侧栏共用一套按键行为，执行前再次核对当前叠卡状态。
+  function handleStackShortcut(key, repeat) {
+    if (!stackState.open || stackSuspended || isStoryDialog()) return false;
+    const els = stackState.els;
+    if (stackState.roundQuote && key !== 'undo') {
+      if (key === 'ArrowRight' && !repeat) startNextStackRound();
+      return ['ArrowRight', 'ArrowLeft', 'ArrowDown', ' ', 'Enter'].includes(key);
+    }
+    switch (key) {
+      case 'ArrowLeft':
+        if (!els.btnPrev.disabled) prevStackCard();
+        break;
+      case 'ArrowRight':
+        if (!els.btnNext.disabled) nextStackCard('right');
+        break;
+      case ' ':
+      case 'Enter':
+      case 'ArrowDown':
+        if (!repeat && !els.btnAction.disabled && !stackState.animating) executeStackAction(state.settings.mode);
+        break;
+      case 'undo':
+        if (!repeat && !els.btnUndo.disabled) els.btnUndo.click();
+        break;
+      default:
+        return false;
+    }
+    return true;
+  }
+
   function executeStackAction(mode) {
     const curMode = mode || state.settings.mode;
     return toggleStackAction(curMode === 'unlike' ? 'like' : 'collect');
@@ -2830,6 +3246,8 @@
 
     const s = state.settings;
     const M = C.MODES[s.mode];
+    const countAtStart = state.lifetimeCleaned;
+    const currentBatchId = 'batch_' + nowMs() + '_' + Math.random().toString(36).slice(2, 7);
 
     try {
       await assertOwnProfile();
@@ -2877,10 +3295,10 @@
         return;
       }
 
+      state.batchResult = null;
       state.running = true;
       state.stopRequested = false;
-      state.stats = { ok: 0, fail: 0, risk: false, startedAt: nowMs(), total: planned };
-      const currentBatchId = 'batch_' + nowMs() + '_' + Math.random().toString(36).slice(2, 7);
+      state.stats = { ok: 0, fail: 0, risk: false, startedAt: nowMs(), total: planned, batch: true };
       broadcastState();
 
       let streak = 0;
@@ -2895,10 +3313,13 @@
         const note = queue[i];
         if (isProcessed(s.mode, note.id)) continue;
 
-        if (C.shouldCooldown(done, s.cooldownEvery)) {
-          const companion = (C && C.getEmotionQuote) ? C.getEmotionQuote('cooldown') : '';
-          log('批次冷却 ' + Math.round(s.cooldownMs / 1000) + ' 秒… ' + (companion ? (' ' + companion) : ''), 'warn');
-          if (!(await interruptibleSleep(s.cooldownMs))) { log('冷却中被停止', 'warn'); break; }
+        if (s.cooldownMs > 0 && C.shouldCooldown(done, s.cooldownEvery)) {
+          state.stats.resting = true;
+          log('已处理 ' + done + ' 篇，休息 ' + (s.cooldownMs / 1000) + ' 秒', 'info');
+          const resume = await interruptibleSleep(s.cooldownMs);
+          state.stats.resting = false;
+          if (!resume) { log('休息期间已停止', 'warn'); break; }
+          broadcastState();
         }
 
         if (!(await interruptibleSleep(C.delayBetween(s.minDelay, s.maxDelay)))) {
@@ -2922,7 +3343,7 @@
           if (C.isSuccess(res.payload)) {
             streak = 0;
             state.stats.ok++;
-            state.lifetimeCleaned = (state.lifetimeCleaned || 0) + 1;
+            updateCount(s.mode, note.id);
             markProcessed(s.mode, note.id);
             removeCandidate(s.mode, note.id);
             state.selected.delete(note.id);
@@ -2976,6 +3397,16 @@
       log('中断：' + ((e && e.message) || e), 'err');
     } finally {
       const wasRunning = state.running;
+      if (wasRunning && state.stats.batch) {
+        const { ok, fail, risk, total } = state.stats;
+        const remaining = Math.max(0, total - ok - fail);
+        const status = risk ? '触发风控，已停止' : state.stopRequested && remaining ? '已手动停止'
+          : remaining ? '清理已中断' : fail ? '清理结束，有操作失败' : '本次清理完成';
+        state.batchResult = {
+          id: currentBatchId, mode: s.mode, status, ok, fail, remaining,
+          quote: ok === total ? C.getEmotionQuote('batchDone', ok) : '',
+        };
+      }
       state.running = false;
       state.stopRequested = false;
       updateSelectionFeedback();
@@ -2996,32 +3427,7 @@
         });
 
         if (state.stats.ok > 0) {
-          const prevCleaned = Math.max(0, state.lifetimeCleaned - state.stats.ok);
-          const milestone = C.checkMilestone(prevCleaned, state.lifetimeCleaned, state.unlockedMilestones);
-
-          quietly(chrome.storage.local.set({
-            [KEY_LIFETIME]: state.lifetimeCleaned,
-            [KEY_UNLOCKED_MILESTONES]: state.unlockedMilestones,
-          }));
-
-          if (milestone) {
-            state.unlockedMilestones.push(milestone.count);
-            quietly(chrome.storage.local.set({ [KEY_UNLOCKED_MILESTONES]: state.unlockedMilestones }));
-            quietly(chrome.runtime.sendMessage({
-              type: 'RN_MILESTONE_UNLOCKED',
-              milestone: milestone,
-              lifetime: state.lifetimeCleaned,
-            }));
-            showPageMilestoneModal(milestone, state.lifetimeCleaned);
-          } else {
-            const warmMsg = (C && C.getEmotionQuote)
-              ? C.getEmotionQuote('batchDone', state.stats.ok)
-              : ('🎉 清理完成！已处理 ' + state.stats.ok + ' 篇笔记');
-            log(warmMsg + ' 若帮到了你，欢迎请作者喝杯咖啡 ☕', 'ok', {
-              isSponsor: true,
-            });
-            showToast(warmMsg);
-          }
+          settleMilestones(countAtStart, !state.stats.risk && state.stats.ok === state.stats.total);
         }
       }
     }
@@ -3032,6 +3438,7 @@
     if (!state.mounted) mount();
     const M = C.MODES[state.settings.mode];
     const prevCount = state.candidates ? state.candidates.length : 0;
+    state.batchResult = null;
     state.running = true;
     state.scanning = true;
     state.stopRequested = false;
@@ -3067,7 +3474,7 @@
   }
 
   async function undoRun(options) {
-    if (state.running) return;
+    if (state.running || stackState.working) return;
     const mode = (options && options.mode) || state.settings.mode;
     const M = C.MODES[mode];
     const target = C.findUndoTarget(state.history, mode, options);
@@ -3085,7 +3492,9 @@
       if (!window.confirm(confirmMsg)) return;
     }
 
+    state.batchResult = null;
     state.running = true;
+    if (stackState.open) renderStackCard();
     state.stopRequested = false;
     state.stats = { ok: 0, fail: 0, risk: false, startedAt: nowMs(), total: items.length };
     broadcastState();
@@ -3133,11 +3542,25 @@
 
             // 若叠卡速览浮层处于打开状态，将恢复的笔记插回叠卡列表当前位置并刷新卡片展示
             if (stackState.open) {
+              stackState.sessionIds.delete(h.id);
+              if (stackState.roundQuote && stackState.roundRemoved.has(h.id)) {
+                stackState.index = stackState.list.length;
+              }
+              stackState.roundRemoved.delete(h.id);
+              stackState.roundQuote = '';
               const existingIdx = stackState.list.findIndex(function (n) { return n.id === h.id; });
               if (existingIdx === -1) {
                 stackState.list.splice(stackState.index, 0, restoredNote);
               }
               renderStackCard();
+              if (isSingle && h.source === 'stack') {
+                quietUntil = 0;
+                if (currentStory?.tier === 'visit') closeStory();
+                const epoch = reviewEpoch;
+                setTimeout(() => {
+                  if (epoch === reviewEpoch && stackState.list[stackState.index]?.id === h.id) encounter('undo');
+                }, 120);
+              }
             }
 
             const prefix = isSingle ? ('已撤销单篇（' + itemM.undoVerb + '）') : ('[' + (i + 1) + '/' + items.length + '] 已' + itemM.undoVerb);
@@ -3316,6 +3739,7 @@
     if (state.running) return;
     if (!window.confirm('清空「已处理」记录和撤销历史？这不会影响账号，只是让这些笔记重新进入候选。')) return;
     state.processed = { uncollect: [], unlike: [] };
+    state.batchResult = null;
     state.history = [];
     state.modeCache = { uncollect: [], unlike: [] };
     state.modeSelected = { uncollect: new Map(), unlike: new Map() };
@@ -3448,8 +3872,8 @@
       '  <div class="rn-stack-header">',
       '    <div class="rn-stack-title-area">',
       '      <div class="rn-stack-order-group" id="rn-stack-order-group">',
-      '        <button class="rn-stack-order-btn' + (stackState.orderMode === 'desc' ? ' rn-active' : '') + '" id="rn-order-desc" data-order="desc" type="button" title="倒序：从最新笔记开始浏览">倒序</button>',
-      '        <button class="rn-stack-order-btn' + (stackState.orderMode === 'asc' ? ' rn-active' : '') + '" id="rn-order-asc" data-order="asc" type="button" title="正序：按时间从旧到新浏览">正序</button>',
+      '        <button class="rn-stack-order-btn' + (stackState.orderMode === 'desc' ? ' rn-active' : '') + '" id="rn-order-desc" data-order="desc" type="button" title="倒序：从最新笔记开始浏览">最新</button>',
+      '        <button class="rn-stack-order-btn' + (stackState.orderMode === 'asc' ? ' rn-active' : '') + '" id="rn-order-asc" data-order="asc" type="button" title="正序：按时间从旧到新浏览">最早</button>',
       '        <button class="rn-stack-order-btn' + (stackState.orderMode === 'random' ? ' rn-active' : '') + '" id="rn-order-random" data-order="random" type="button" title="随机：随机抽取回顾">随机</button>',
       '      </div>',
       '      <span class="rn-stack-counter" id="rn-stack-counter">第 0 / 0 篇</span>',
@@ -3458,41 +3882,47 @@
       '      <button class="rn-stack-close" id="rn-stack-close" type="button" title="关闭 (Esc)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>',
       '    </div>',
       '  </div>',
+      '  <section class="rn-round" hidden aria-live="polite">',
+      '    <button type="button" class="rn-round-mark" aria-label="切换乌龙回顾动画" title="点击切换乌龙动画"></button>',
+      '    <h2>这一轮，回顾完成</h2>',
+      '    <strong id="rn-round-count"></strong>',
+      '    <span id="rn-round-stats"></span>',
+      '    <div class="rn-review-total"></div><p id="rn-round-message"></p>',
+      '    <button type="button" class="rn-stack-action-btn" id="rn-round-next">开始下一轮 →</button>',
+      '    <button type="button" id="rn-round-exit">结束浏览 <kbd>Esc</kbd></button>',
+      '  </section>',
       '  <div class="rn-stack-deck" id="rn-stack-deck">',
       '    <div class="rn-card-layer rn-layer-2" id="rn-layer-2"></div>',
       '    <div class="rn-card-layer rn-layer-1" id="rn-layer-1"></div>',
       '    <div class="rn-card-main" id="rn-card-main">',
       '      <div class="rn-card-cover-box" id="rn-card-cover-box" title="点击直接预览原生笔记（按住 Cmd/Ctrl 在新标签页打开）">',
       '        <img class="rn-card-cover-img" id="rn-card-img" alt="封面" style="display:none;" />',
+      '        <img id="rn-stack-sponsor-code" alt="微信赞赏码" hidden />',
       '        <div class="rn-card-cover-empty" id="rn-card-empty"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.4"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg></div>',
-      '        <span class="rn-card-status-pill" id="rn-card-status">待处理</span>',
+      '        <span class="rn-card-status-pill" id="rn-card-status">预览笔记 ↗</span>',
       '      </div>',
       '      <div class="rn-card-info-box">',
       '        <div class="rn-card-title" id="rn-card-title"></div>',
       '        <div class="rn-card-meta">',
       '          <span class="rn-card-author" id="rn-card-author"></span>',
-      '          <span id="rn-card-id"></span>',
+      '          <span class="rn-card-tag" id="rn-card-id"></span>',
+      '          <button id="rn-stack-sponsor" type="button" aria-controls="rn-stack-sponsor-code" hidden></button>',
       '        </div>',
       '      </div>',
       '    </div>',
       '  </div>',
       '  <div class="rn-stack-actions">',
       '    <button class="rn-action-nav-btn" id="rn-stack-prev" type="button" title="上一张 (快捷键: ←)">',
-      '      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;"><polyline points="15 18 9 12 15 6"></polyline></svg> 上一个',
+      '      ← 上一篇',
       '    </button>',
       '    <div class="rn-action-exec-btns">',
       '      <button class="rn-stack-action-btn" id="rn-stack-action" type="button" aria-label="执行操作" title="取消操作 (快捷键: 空格 / 回车 / ↓)"></button>',
       '    </div>',
       '    <button class="rn-action-nav-btn" id="rn-stack-next" type="button" title="下一张 (快捷键: →)">',
-      '      下一个 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;"><polyline points="9 18 15 12 9 6"></polyline></svg>',
+      '      下一篇 →',
       '    </button>',
       '  </div>',
-      '  <div class="rn-stack-tips">',
-      '    <span><kbd>Space</kbd> 取消操作</span>',
-      '    <span><kbd>←</kbd> <kbd>→</kbd> 翻页</span>',
-      '    <span><kbd>' + undoKeyLabel + '</kbd> 撤销</span>',
-      '    <span><kbd>Esc</kbd> 关闭</span>',
-      '  </div>',
+      '  <button id="rn-stack-undo" type="button" disabled>↶ 撤销上次操作 <kbd>' + undoKeyLabel + '</kbd></button>',
       '</div>',
     ].join('');
     root.appendChild(stackOverlay);
@@ -3516,6 +3946,11 @@
 
     stackState.els = {
       overlay: stackOverlay,
+      summary: $('.rn-round', root),
+      roundCount: $('#rn-round-count', root),
+      roundStats: $('#rn-round-stats', root),
+      roundMessage: $('#rn-round-message', root),
+      actions: $('.rn-stack-actions', root),
       deck: $('#rn-stack-deck', root),
       counter: $('#rn-stack-counter', root),
       close: $('#rn-stack-close', root),
@@ -3529,6 +3964,8 @@
       title: $('#rn-card-title', root),
       author: $('#rn-card-author', root),
       id: $('#rn-card-id', root),
+      btnSponsor: $('#rn-stack-sponsor', root),
+      sponsorCode: $('#rn-stack-sponsor-code', root),
       btnPrev: $('#rn-stack-prev', root),
       btnNext: $('#rn-stack-next', root),
       btnAction: $('#rn-stack-action', root),
@@ -3539,6 +3976,16 @@
       coverBox: $('#rn-card-cover-box', root),
       btnUndo: $('#rn-stack-undo', root),
     };
+
+    if (localBuild) {
+      stackState.els.counter.addEventListener('click', ev => {
+        if (ev.altKey) toggleMotionPicker();
+      });
+      stackState.els.counter.addEventListener('dblclick', ev => {
+        ev.stopPropagation();
+        if (!ev.altKey) previewSequence();
+      });
+    }
 
     function handleStackPreview(ev) {
       ev.stopPropagation();
@@ -3580,11 +4027,16 @@
       state.els.filterPillClear.addEventListener('click', function (ev) {
         ev.stopPropagation();
         state.settings.keyword = '';
+        state.anchorId = null;
+        saveSettings();
+        stackState.filter.keyword = '';
+        stackState.filter.explicitIds = null;
+        if (stackState.open) syncStackListToFilter();
         afterSelectionChange();
         try {
           quietly(chrome.runtime.sendMessage({ type: 'RN_FILTER_CLEARED' }));
         } catch (e) {}
-        showToast('已清空搜索筛选条件');
+        showToast('已清空搜索词');
       });
     }
 
@@ -3598,6 +4050,12 @@
       ev.stopPropagation();
     });
 
+    $('.rn-round-mark', root).addEventListener('click', ev => {
+      const mark = ev.currentTarget;
+      playRoundMotion(mark, (Number(mark.dataset.index) + 1) % roundMotions.length);
+    });
+    $('#rn-round-next', root).addEventListener('click', startNextStackRound);
+    $('#rn-round-exit', root).addEventListener('click', closeStackView);
     stackState.els.close.addEventListener('click', function (ev) {
       ev.stopPropagation();
       closeStackView();
@@ -3622,6 +4080,14 @@
       nextStackCard('left');
     });
 
+    stackState.els.btnSponsor.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      const code = stackState.els.sponsorCode;
+      if (!code.src) code.src = chrome.runtime.getURL('assets/sponsor.jpg');
+      code.hidden = !code.hidden;
+      renderStackCard();
+    });
+
     const stackActionBtn = stackState.els.btnAction || $('#rn-stack-action', root);
     if (stackActionBtn) {
       stackActionBtn.addEventListener('click', function (ev) {
@@ -3633,7 +4099,10 @@
     if (stackState.els.btnUndo) {
       stackState.els.btnUndo.addEventListener('click', function (ev) {
         ev.stopPropagation();
-        undoRun({ undoType: 'single', mode: state.settings.mode });
+        const latest = C.findUndoTarget(state.history, state.settings.mode);
+        if (latest?.type !== 'single' || stackState.working) return;
+        stackState.els.overlay.focus();
+        undoRun({ undoType: 'single', mode: state.settings.mode, noteId: latest.noteId });
       });
     }
 
@@ -3641,35 +4110,16 @@
     const mOverlay = document.createElement('div');
     mOverlay.className = 'rn-page-milestone-overlay';
     mOverlay.id = 'rn-page-milestone-overlay';
-    mOverlay.innerHTML = [
-      '<div class="rn-page-milestone-card">',
-      '  <div class="rn-confetti-container" id="rn-page-confetti"></div>',
-      '  <button class="rn-page-milestone-close" id="rn-page-m-close" type="button" title="关闭">&times;</button>',
-      '  <div class="rn-page-milestone-badge" id="rn-page-m-badge">🌱</div>',
-      '  <div class="rn-page-milestone-tag" id="rn-page-m-tag">MILESTONE 10</div>',
-      '  <h3 class="rn-page-milestone-title" id="rn-page-m-title">初见轻盈</h3>',
-      '  <div class="rn-page-milestone-desc" id="rn-page-m-desc">踏出数字断舍离的第一步，感觉真棒！</div>',
-      '  <div class="rn-page-milestone-quote" id="rn-page-m-quote">“种一棵树最好的时间是十年前，其次是现在。”</div>',
-      '  <div class="rn-page-milestone-stats">已累计断舍离 <b id="rn-page-m-count">10</b> 篇笔记 🌿</div>',
-      '  <button class="rn-page-milestone-btn" id="rn-page-m-ok" type="button">收下这份轻盈 ✨</button>',
-      '</div>',
-    ].join('');
+    mOverlay.innerHTML = '<section class="rn-story"><button id="rn-page-m-close" aria-label="关闭">×</button>' +
+      '<div id="rn-story-art" aria-hidden="true"></div><div class="rn-story-copy">' +
+      '<div class="rn-story-label">乌龙 · <span id="rn-page-m-title"></span></div>' +
+      '<div class="rn-story-total"><span id="rn-story-kind">累计整理</span> <b id="rn-page-m-count"></b> 篇</div>' +
+      '<div id="rn-page-m-desc"></div></div>' +
+      '<footer><button id="rn-story-save">保存纪念卡</button><button id="rn-page-m-ok">继续</button></footer></section>';
     root.appendChild(mOverlay);
-
-    const closePageM = function (ev) {
-      if (ev) ev.stopPropagation();
-      mOverlay.classList.remove('rn-open');
-      if (!stackState.open) {
-        if (state.els && state.els.host) {
-          state.els.host.style.width = '0';
-          state.els.host.style.height = '0';
-          state.els.host.style.pointerEvents = 'none';
-        }
-      }
-    };
-    $('#rn-page-m-close', root).addEventListener('click', closePageM);
-    $('#rn-page-m-ok', root).addEventListener('click', closePageM);
-
+    $('#rn-page-m-close', root).onclick = closeStory;
+    $('#rn-page-m-ok', root).onclick = closeStory;
+    $('#rn-story-save', root).onclick = saveStory;
     state.els.mOverlay = mOverlay;
     bindPageEvents();
     refreshPageCards();
@@ -3679,59 +4129,111 @@
     pageTimer = setInterval(refreshPageCards, 400);
   }
 
+  function unlockMilestone(milestone) {
+    // 日志归页面端维护，确保侧边栏轮询或重新打开后仍能看到本次成就。
+    appendLog('乌龙 · ' + milestone.title + ' · 累计整理 ' + state.lifetimeCleaned + ' 篇笔记 🌿', 'ok');
+    quietly(chrome.runtime.sendMessage({
+      type: 'RN_MILESTONE_UNLOCKED',
+      milestone: milestone,
+      lifetime: state.lifetimeCleaned,
+      state: fullPublicState(),
+    }));
+    if (isStoryDialog()) pendingStories.push({ ...milestone, total: state.lifetimeCleaned });
+    else showPageMilestoneModal(milestone, state.lifetimeCleaned);
+  }
+
+  let storyTimer, currentStory, storyFocus;
+  function isStoryDialog() {
+    return currentStory?.tier === 'card' && state.els?.mOverlay?.classList.contains('rn-open');
+  }
+
+  function closeStory() {
+    clearTimeout(storyTimer);
+    globalThis.RNOolo?.stopMotion(state.els?.root?.getElementById('rn-story-art'));
+    const dialog = isStoryDialog();
+    state.els?.mOverlay?.classList.remove('rn-open');
+    currentStory = null;
+    if (dialog) {
+      if (stackState.open) stackState.els.overlay.focus();
+      else storyFocus?.focus?.({ preventScroll: true });
+    }
+    storyFocus = null;
+    if (pendingStories.length && stackState.open) queueMicrotask(() => {
+      if (currentStory || !pendingStories.length || !stackState.open) return;
+      const next = pendingStories.shift();
+      showPageMilestoneModal(next, next.total || next.count);
+    });
+  }
+
+  function saveStory() {
+    if (!isStoryDialog()) return;
+    const { count, title, desc } = currentStory;
+    const total = $('#rn-page-m-count', state.els.root).textContent;
+    const art = globalThis.RNOolo.story(count, currentStory.review);
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1170" viewBox="0 0 360 390">' +
+      '<rect width="360" height="390" fill="#fffaf0"/>' + art +
+      '<g text-anchor="middle" font-family="sans-serif" fill="#382819">' +
+      '<text x="180" y="269" font-size="14">乌龙 · ' + title + '</text>' +
+      '<text x="180" y="313" font-size="26" font-weight="700">' + (currentStory.review ? '累计回顾 ' : '累计整理 ') + total + ' 篇</text>' +
+      '<text x="180" y="351" font-size="15">' + desc + '</text></g></svg>';
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1080;
+      canvas.height = 1170;
+      canvas.getContext('2d').drawImage(img, 0, 0);
+      const a = document.createElement('a');
+      a.download = '乌龙-' + count + '-' + title + '.png';
+      a.href = canvas.toDataURL('image/png');
+      a.click();
+    };
+    img.onerror = () => showToast('纪念卡生成失败，请再试一次');
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+
   function showPageMilestoneModal(milestone, lifetimeCount) {
-    if (!milestone) return;
     if (!state.mounted) mount();
-    const root = state.els && state.els.root;
-    if (!root) return;
-    const overlay = $('#rn-page-milestone-overlay', root);
-    if (!overlay) return;
-
-    if (state.els && state.els.host) {
-      state.els.host.style.width = '100vw';
-      state.els.host.style.height = '100vh';
-      state.els.host.style.pointerEvents = 'auto';
+    const root = state.els.root;
+    const overlay = state.els.mOverlay;
+    if (currentStory) closeStory();
+    if (milestone.tier !== 'visit') {
+      stackState.els?.overlay?.querySelectorAll('.rn-farewell').forEach(layer => layer.remove());
+      previewFade?.cancel();
     }
-
-    const badge = $('#rn-page-m-badge', root);
-    const tag = $('#rn-page-m-tag', root);
-    const title = $('#rn-page-m-title', root);
-    const desc = $('#rn-page-m-desc', root);
-    const quoteEl = $('#rn-page-m-quote', root);
-    const countEl = $('#rn-page-m-count', root);
-
-    if (badge) badge.textContent = milestone.badge || '🌱';
-    if (tag) tag.textContent = milestone.tag || ('MILESTONE ' + milestone.count);
-    if (title) title.textContent = milestone.title || '达成成就';
-    if (desc) desc.textContent = milestone.desc || '';
-
-    const quotes = Array.isArray(milestone.quotes) ? milestone.quotes : [];
-    const quote = quotes.length ? quotes[Math.floor(Math.random() * quotes.length)] : '愿你在纷繁世界里，始终保持内心的澄澈与专注。';
-    if (quoteEl) quoteEl.textContent = quote;
-    if (countEl) countEl.textContent = String(lifetimeCount || milestone.count);
-
-    const confettiBox = $('#rn-page-confetti', root);
-    if (confettiBox) {
-      confettiBox.innerHTML = '';
-      const colors = ['#f59e0b', '#ff2442', '#10b981', '#3b82f6', '#8b5cf6', '#ec4899'];
-      for (let i = 0; i < 28; i++) {
-        const piece = document.createElement('div');
-        piece.className = 'rn-page-confetti';
-        piece.style.left = (Math.random() * 96) + '%';
-        piece.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
-        piece.style.animationDelay = (Math.random() * 1.2) + 's';
-        piece.style.animationDuration = (1.8 + Math.random() * 1.2) + 's';
-        piece.style.width = (5 + Math.random() * 5) + 'px';
-        piece.style.height = (7 + Math.random() * 6) + 'px';
-        piece.style.transform = 'rotate(' + Math.floor(Math.random() * 360) + 'deg)';
-        confettiBox.appendChild(piece);
-      }
-    }
-
+    currentStory = milestone;
+    const dialog = milestone.tier === 'card';
+    overlay.dataset.tier = milestone.tier;
+    overlay.dataset.chapter = milestone.key || milestone.count;
+    overlay.dataset.kind = milestone.review ? 'review' : 'cleanup';
+    $('#rn-story-kind', root).textContent = milestone.review ? '累计回顾' : '累计整理';
+    overlay.setAttribute('role', dialog ? 'dialog' : 'status');
+    if (dialog) overlay.setAttribute('aria-modal', 'true');
+    else overlay.removeAttribute('aria-modal');
+    overlay.setAttribute('aria-labelledby', 'rn-page-m-title');
+    $('#rn-page-m-title', root).textContent = milestone.title;
+    $('#rn-page-m-count', root).textContent = String(lifetimeCount);
+    $('#rn-page-m-desc', root).textContent = milestone.desc;
+    const art = $('#rn-story-art', root);
+    const scene = dialog ? null : milestone.motion || { 10: 'peek', 30: 'stir', 300: 'flight' }[milestone.count];
+    const duration = scene && globalThis.RNOolo?.perform(art, scene);
+    if (!duration) art.innerHTML = globalThis.RNOolo?.story(milestone.count, milestone.review) || '';
+    overlay.style.setProperty('--rn-visit', (duration || 3500) + 'ms');
+    void overlay.offsetWidth;
     overlay.classList.add('rn-open');
+    if (dialog) {
+      storyFocus = root.activeElement || document.activeElement;
+      $('#rn-page-m-ok', root).focus();
+    } else {
+      storyTimer = setTimeout(closeStory, (duration || 3500) + 50);
+    }
   }
 
   function unmount() {
+    clearTimeout(dwellTimer);
+    clearTimeout(nightTimer);
+    reviewEpoch++;
+    pendingStories.length = 0;
+    closeStory();
     if (!state.mounted) return;
     try {
       if (state.els && state.els.host && state.els.host.parentNode) {
@@ -3793,7 +4295,10 @@
         fail: state.stats.fail,
         risk: state.stats.risk,
         total: state.stats.total || 0,
+        batch: !!state.stats.batch,
+        resting: !!state.stats.resting,
       },
+      batchResult: state.batchResult,
       logs: state.logs.slice(-100),
       processed: {
         uncollect: state.processed.uncollect.slice(),
@@ -3817,6 +4322,7 @@
       isOwnNotes: isOwnNotesPage(),
       risk: state.stats.risk,
       lifetimeCleaned: state.lifetimeCleaned,
+      reviewTotal: state.reviewTotal || 0,
       unlockedMilestones: state.unlockedMilestones,
     };
   }
@@ -4048,6 +4554,7 @@
     if (!msg || typeof msg.type !== 'string' || msg.type.indexOf('RN_') !== 0) return;
 
     if (msg.type === 'RN_STATE' || msg.type === 'RN_GET_STATE') {
+      if (msg.type === 'RN_GET_STATE' && state.settings.keyword && notePanelActivity()) refreshPageCards();
       syncDomCardsToCandidates();
       sendResponse({ ok: true, state: fullPublicState() });
       return;
@@ -4095,19 +4602,22 @@
       return;
     }
     if (msg.type === 'RN_SYNC_STACK_FILTER') {
-      if (typeof msg.keyword === 'string') {
-        state.settings.keyword = msg.keyword.slice(0, 200);
+      const keyword = typeof msg.keyword === 'string' ? msg.keyword.trim().slice(0, 200) : undefined;
+      const changed = keyword !== undefined && state.settings.keyword !== keyword;
+      if (changed) {
+        state.settings.keyword = keyword;
+        state.anchorId = null;
+        saveSettings();
       }
-      syncStackListToFilter({
-        keyword: msg.keyword,
-        tag: msg.tag,
-        ids: msg.ids,
-      });
+      syncStackListToFilter({ keyword, tag: msg.tag, ids: msg.ids });
+      const reconnected = keyword && notePanelActivity();
+      if (changed) afterSelectionChange();
+      else if (reconnected) refreshPageCards();
       sendResponse({ ok: true });
       return;
     }
     if (msg.type === 'RN_SET_KEYWORD') {
-      state.sidepanelConnected = true;
+      notePanelActivity();
       const newKw = String(msg.keyword || '').slice(0, 200);
       const kwChanged = state.settings.keyword !== newKw || stackState.filter.keyword !== newKw.trim();
       state.settings.keyword = newKw;
@@ -4123,7 +4633,7 @@
       saveSettings();
       state.anchorId = null;
       afterSelectionChange();
-      if (stackState.open) syncStackListToFilter();
+      if (stackState.open) syncStackListToFilter({ keyword: '', ids: null });
       sendResponse({ ok: true, state: fullPublicState() });
       return;
     }
@@ -4159,12 +4669,16 @@
       return;
     }
     if (msg.type === 'RN_UPDATE_SETTINGS') {
-      state.settings = C.clampSettings(Object.assign({}, state.settings, msg.settings || {}));
-      saveSettings();
-      applyTheme();
-      broadcastState();
-      sendResponse({ ok: true, state: fullPublicState() });
-      return;
+      const previous = state.settings;
+      const updated = C.clampSettings({ ...previous, ...msg.settings });
+      state.settings = updated;
+      saveSettings().then(ok => {
+        if (!ok && state.settings === updated) state.settings = previous;
+        applyTheme();
+        broadcastState();
+        sendResponse({ ok, state: fullPublicState() });
+      });
+      return true;
     }
     if (msg.type === 'RN_CLEAR_RECORDS') {
       clearRecords();
@@ -4181,6 +4695,10 @@
       });
       return;
     }
+    if (msg.type === 'RN_STACK_SHORTCUT') {
+      sendResponse({ ok: handleStackShortcut(msg.key, msg.repeat) });
+      return;
+    }
     if (msg.type === 'RN_CLOSE_STACK_VIEW') {
       if (stackState.open) closeStackView();
       sendResponse({ ok: true, state: fullPublicState() });
@@ -4191,8 +4709,22 @@
       sendResponse({ ok: ok, state: fullPublicState() });
       return;
     }
+    if (msg.type === 'RN_PREVIEW_FAREWELL') {
+      sendResponse(previewSequence(msg.effect));
+      return;
+    }
+    if (msg.type === 'RN_PREVIEW_OOLO') {
+      sendResponse(previewOolo(msg.scene));
+      return;
+    }
     if (msg.type === 'RN_PREVIEW_MILESTONE') {
-      showPageMilestoneModal(msg.milestone, msg.lifetime || 10);
+      if (!PROFILE_RE.test(location.pathname)) {
+        sendResponse({ ok: false, reason: '请切换到小红书个人主页再预览里程碑' });
+        return;
+      }
+      const story = C.MILESTONES.find(m => m.count === msg.milestone?.count);
+      if (!story) return sendResponse({ ok: false, reason: '未知里程碑' });
+      showPageMilestoneModal(story, story.count);
       sendResponse({ ok: true, state: fullPublicState() });
       return;
     }

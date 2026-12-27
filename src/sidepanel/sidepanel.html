@@ -7,14 +7,40 @@
   <link rel="stylesheet" href="sidepanel.css" />
 </head>
 <body>
+  <svg aria-hidden="true" width="0" height="0" style="position:absolute">
+    <symbol id="rn-tea-cup" viewBox="0 0 24 24" stroke="none">
+      <path d="M7 6.5C7 5.67 7.67 5 8.5 5H15.5C16.33 5 17 5.67 17 6.5V7H7V6.5Z" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.8"/>
+      <rect x="5.5" y="7" width="13" height="2.2" rx="1.1" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.6"/>
+      <path d="M6.6 9.2L7.8 19.3C7.9 20.3 8.7 21 9.7 21H14.3C15.3 21 16.1 20.3 16.2 19.3L17.4 9.2H6.6Z" fill="#1E3A8A"/>
+      <path d="M7.1 13.2C8.6 14.3 10.3 14.6 12 14C13.7 13.4 15.4 13.6 16.9 14.3L16.2 19.3C16.1 20.3 15.3 21 14.3 21H9.7C8.7 21 7.9 20.3 7.8 19.3L7.1 13.2Z" fill="#FFFFFF"/>
+      <circle cx="12" cy="11.4" r="1.1" fill="#FFFFFF"/>
+    </symbol>
+  </svg>
   <div class="rn-panel">
-    <header class="rn-hdr rn-mode-banner" id="rn-mode-banner" title="侧边栏模式跟随左侧小红书页面当前激活的标签">
+    <header class="rn-hdr rn-mode-banner" id="rn-mode-banner" data-mode="uncollect" title="侧边栏模式跟随左侧小红书页面当前激活的标签">
       <div class="rn-mode-info">
-        <span class="rn-mode-icon" id="rn-mode-icon">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="#f59e0b" stroke="#f59e0b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
-        </span>
-        <span class="rn-mode-title" id="rn-mode-title">已读取 <b id="rn-s-cand">0</b> 条收藏</span>
-        <button class="rn-btn rn-mini rn-mode-scan-btn" id="rn-scan" type="button" title="批量管理前需先读取页面数据：&#10;• 点击【读取】：插件自动向下滚动页面并读取更多笔记&#10;• 手动浏览：在小红书页面自主下滑浏览，笔记也会实时自动载入">读取</button>
+        <div class="rn-mode-summary">
+          <span id="rn-activity" aria-hidden="true"></span>
+          <span class="rn-mode-icon" id="rn-mode-icon" aria-hidden="true">
+            <svg class="rn-icon-star" width="14" height="14" viewBox="0 0 24 24" fill="#f59e0b" stroke="#f59e0b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+            <svg class="rn-icon-heart" width="14" height="14" viewBox="0 0 24 24" fill="#ff2442" stroke="#ff2442" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>
+            <svg class="rn-icon-notes" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+          </span>
+          <div class="rn-heading">
+            <h1 class="rn-mode-title" id="rn-mode-title">我的收藏</h1>
+            <div class="rn-mode-sub">
+              <span id="rn-read-count">已读取 <span id="rn-s-cand">0</span> 篇</span>
+              <span id="rn-ai-status" hidden></span>
+            </div>
+          </div>
+        </div>
+        <div class="rn-mode-actions">
+          <button class="rn-btn rn-mini rn-mode-scan-btn" id="rn-scan" type="button" title="批量管理前需先读取页面数据：&#10;• 点击【读取】：插件自动向下滚动页面并读取更多笔记&#10;• 手动浏览：在小红书页面自主下滑浏览，笔记也会实时自动载入">读取</button>
+          <button class="rn-btn rn-mini rn-btn-ai" id="rn-btn-ai" type="button" title="使用 DeepSeek 智能分析笔记分类与时效/营销属性">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"></path></svg>
+            <span>AI 分类</span>
+          </button>
+        </div>
       </div>
       <div class="rn-hdr-actions">
         <button class="rn-icobtn" id="rn-gear" type="button" title="偏好设置与维护">
@@ -23,13 +49,9 @@
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
           </svg>
         </button>
-        <button class="rn-icobtn rn-close-btn" id="rn-btn-close" type="button" title="关闭设置 (Esc)" hidden>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-          </svg>
-        </button>
+
       </div>
+      <progress id="rn-ai-progress" aria-label="AI 分类进度" hidden></progress>
     </header>
 
     <div class="rn-body">
@@ -38,63 +60,76 @@
         <!-- 提示 / 警告 -->
         <div class="rn-alert" id="rn-alert" hidden></div>
 
+        <!-- 有分类时，放大镜固定在可横滑的标签栏外。 -->
+        <div class="rn-find-row" id="rn-find-row" hidden>
+          <div class="rn-tag-filter-bar" id="rn-tag-filter-bar">
+            <div class="rn-tag-chips" id="rn-tag-chips"></div>
+          </div>
+          <button class="rn-icobtn rn-search-toggle" id="rn-search-toggle" type="button"
+                  aria-controls="rn-search" aria-expanded="false" aria-label="搜索笔记标题" title="搜索笔记标题">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="M16 16l5 5"/></svg>
+          </button>
+        </div>
+
         <!-- 搜索筛选 -->
-        <div class="rn-search">
+        <div class="rn-search" id="rn-search">
           <div class="rn-search-box rn-grow">
-            <input class="rn-input rn-grow rn-search-input" id="rn-q" type="text" placeholder="搜索已读笔记：标题 / 片段 / id，-词 排除" autocomplete="off" />
-            <button class="rn-search-clear" id="rn-search-clear" type="button" title="清空搜索词 (Esc)" hidden>×</button>
+            <svg class="rn-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="M16 16l5 5"/></svg>
+            <input class="rn-input rn-grow rn-search-input" id="rn-q" type="text" placeholder="搜索笔记标题" aria-label="搜索笔记标题" autocomplete="off" />
+            <button class="rn-search-clear" id="rn-search-clear" type="button" aria-label="清空搜索词" title="清空搜索词 (Esc)" hidden>×</button>
           </div>
           <span class="rn-hit" id="rn-hit">0/0</span>
         </div>
 
-        <!-- 批量选择工具栏 -->
-        <div class="rn-tools">
-          <button class="rn-btn rn-mini" id="rn-sel-all" type="button" title="勾选当前列表的全部未处理笔记">全选</button>
-          <button class="rn-btn rn-mini" id="rn-sel-invert" type="button">反选</button>
-          <button class="rn-btn rn-mini" id="rn-sel-clear" type="button">清空</button>
-          <button class="rn-btn rn-mini rn-btn-ai" id="rn-btn-ai" type="button" title="使用 DeepSeek 智能分析笔记分类与时效/营销属性">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"></path></svg>
-            <span>AI 分类</span>
-          </button>
-          <button class="rn-btn rn-mini" id="rn-btn-stack" type="button" title="以叠卡形式逐篇浏览并快速操作">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
-            <span>叠卡浏览</span>
-          </button>
-        </div>
+        <section class="rn-list-frame" aria-label="笔记列表">
+          <div class="rn-tools">
+            <button class="rn-btn rn-mini" id="rn-sel-all" type="button" title="勾选当前列表的全部未处理笔记">全选</button>
+            <button class="rn-btn rn-mini" id="rn-sel-invert" type="button" title="反选当前筛选结果中的笔记">反选</button>
+            <button class="rn-btn rn-mini" id="rn-sel-clear" type="button" title="清空所有勾选，包括当前筛选隐藏的笔记">清空</button>
+            <button class="rn-btn rn-mini" id="rn-btn-stack" type="button" title="以叠卡形式逐篇浏览并快速操作">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
+              <span>叠卡浏览</span>
+            </button>
+          </div>
 
-        <!-- AI 标签胶囊筛选栏（分析后或有缓存标签时展示） -->
-        <div class="rn-tag-filter-bar" id="rn-tag-filter-bar" hidden>
-          <div class="rn-tag-chips" id="rn-tag-chips"></div>
-        </div>
+          <div class="rn-list" id="rn-list">
+            <div class="rn-empty">正在连接小红书页面…</div>
+          </div>
+        </section>
 
-        <!-- 候选笔记列表 -->
-        <div class="rn-list" id="rn-list">
-          <div class="rn-empty">正在连接小红书页面…</div>
-        </div>
-
-        <!-- 底部控制面板（按钮排列：取消收藏、撤销、操作记录，后两者纯 Icon 紧凑呈现） -->
+        <!-- 主操作和撤销独立于日志展开状态 -->
         <div class="rn-bottom-panel">
+          <div class="rn-companion-banner" id="rn-companion-banner" hidden>
+            <div class="rn-batch-row"><span id="rn-working-cup"></span><strong id="rn-batch-phase"></strong><span id="rn-batch-count"></span></div>
+            <progress id="rn-batch-progress" aria-label="批量清理进度"></progress>
+            <span class="rn-companion-text" id="rn-companion-text"></span>
+          </div>
+          <section class="rn-batch-result" id="rn-batch-result" hidden>
+            <div class="rn-batch-row">
+              <span id="rn-result-cup"></span><strong id="rn-batch-title" role="status"></strong>
+              <button type="button" id="rn-batch-dismiss" aria-label="关闭本次清理结果">×</button>
+            </div>
+            <div id="rn-batch-summary"></div>
+            <div id="rn-batch-quote"></div>
+            <button type="button" id="rn-batch-tea"><svg width="18" height="18" aria-hidden="true"><use href="#rn-tea-cup"/></svg>请作者喝杯乌龙茶</button>
+          </section>
           <div class="rn-bottom-actions">
             <button class="rn-btn rn-primary rn-main-action-btn" id="rn-start" type="button">取消收藏</button>
-            <button class="rn-btn rn-log-undo-btn" id="rn-log-undo" type="button" title="撤销最近一次操作" hidden>
+            <button class="rn-btn rn-log-undo-btn" id="rn-log-undo" type="button" aria-label="撤销上次操作" disabled title="撤销最近一次操作" hidden>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>
             </button>
-            <button class="rn-btn rn-log-toggle-btn" id="rn-log-toggle" type="button" title="收起操作记录">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
-            </button>
           </div>
-          <div class="rn-companion-banner" id="rn-companion-banner" hidden>
-            <span class="rn-companion-text" id="rn-companion-text">正在轻柔处理中… 给小红书服务器喘口气的机会 🍃</span>
-          </div>
-          <div class="rn-log-collapse" id="rn-log-collapse">
-            <div class="rn-log-header">
-              <span class="rn-log-title">操作日志</span>
-              <div class="rn-log-stats">
-                <span class="rn-log-stat" title="已成功处理的笔记篇数">已处理 <b id="rn-s-ok" class="rn-ok">0</b></span>
-                <span class="rn-log-sep">·</span>
-                <span class="rn-log-stat" title="处理失败的笔记篇数">失败 <b id="rn-s-fail" class="rn-bad">0</b></span>
-              </div>
-            </div>
+          <button class="rn-log-header" id="rn-log-toggle" type="button" aria-expanded="false" aria-controls="rn-log-collapse" title="展开操作日志">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"/></svg>
+            <span class="rn-log-title">操作日志</span>
+            <span class="rn-log-stats">
+              <span class="rn-log-stat">已处理 <b id="rn-s-ok">0</b></span>
+              <span class="rn-log-sep">·</span>
+              <span class="rn-log-stat">失败 <b id="rn-s-fail">0</b></span>
+            </span>
+            <svg class="rn-log-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+          </button>
+          <div class="rn-log-collapse" id="rn-log-collapse" hidden>
             <div class="rn-log" id="rn-log"></div>
           </div>
         </div>
@@ -102,121 +137,49 @@
 
       <!-- 视图 2：偏好设置与维护视图 (点击右上角 ⚙ 全屏平滑切入，独享垂直高度，绝不挤压主工作区) -->
       <div class="rn-view rn-view-settings" id="rn-settings" hidden>
+        <header><button id="rn-btn-close" aria-label="返回"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button><h1>设置</h1><span id="status"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg></i><span role="status" id="rn-save-state">已自动保存</span></span></header>
+        <main id="settings">
+        <h2>清理参数<button id="reset"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6"/></svg></i>恢复默认</button></h2>
+        <p class="rn-cleanup-intro">控制批量取消收藏和取消点赞的频率，降低操作过快触发平台风控的风险。建议使用默认参数。</p>
         <div class="rn-settings-card">
-          <div class="rn-settings-hd">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>
-            运行参数
-          </div>
-          <div class="rn-field">
-            <label>操作间隔</label>
-            <input class="rn-input rn-num" id="rn-minDelay" type="number" min="800" max="20000" step="100" />
-            <span>–</span>
-            <input class="rn-input rn-num" id="rn-maxDelay" type="number" min="800" max="60000" step="100" />
-            <label>ms</label>
-          </div>
-          <div class="rn-field">
-            <label>单次上限</label>
-            <input class="rn-input rn-num" id="rn-maxPerRun" type="number" min="1" max="200" step="1" />
-            <label>篇</label>
-            <label>冷却频率</label>
-            <input class="rn-input rn-num" id="rn-cooldownEvery" type="number" min="0" max="200" step="1" />
-            <label>篇 /</label>
-            <input class="rn-input rn-num" id="rn-cooldownMs" type="number" min="0" max="600000" step="5000" />
-            <label>ms</label>
-          </div>
-          <div class="rn-field">
-            <label class="rn-check"><input type="checkbox" id="rn-autoScroll" /> 滚动加载全部</label>
-          </div>
+        <div class="row"><label for="rn-maxPerRun">单次上限</label><span class="values"><input aria-describedby="rn-help-limit" id="rn-maxPerRun" type="number" value="30" min="1" max="200">篇</span><small id="rn-help-limit">达到上限后停止，剩余笔记需再次启动清理。</small></div>
+        <div class="row"><b>操作间隔</b><span class="values"><input aria-describedby="rn-help-delay" aria-label="最短间隔" id="rn-minDelay" type="number" value="1.5" min=".8" max="20" step=".1">至<input aria-describedby="rn-help-delay" aria-label="最长间隔" id="rn-maxDelay" type="number" value="3.2" min=".8" max="60" step=".1">秒</span><small id="rn-help-delay">每次操作前，在这个范围内随机等待。</small></div>
+        <div class="row"><b>批次休息</b><span class="values">每<input aria-describedby="rn-help-pause" aria-label="每批篇数" id="rn-cooldownEvery" type="number" value="20" min="0" max="200">篇休息<input aria-describedby="rn-help-pause" aria-label="休息秒数" id="rn-cooldownMs" type="number" value="45" min="0" max="600" step="5">秒</span><small id="rn-help-pause">每批结束后额外休息。每批篇数填 0 可关闭。</small></div>
         </div>
-
+        <h2>偏好设置</h2>
+        <div class="rn-settings-card tools">
+        <button class="row" data-go="ai"><i class="icon ai"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 3 2.6 7.4L20 13l-7.4 2.6L10 23l-2.6-7.4L0 13l7.4-2.6L10 3Zm9-2v6m-3-3h6"/></svg></i><b>AI 分类</b><span class="sub" id="modelName">未配置</span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
+        <div class="row"><i class="icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M20 4l-2 2M6 18l-2 2"/></svg></i><b>外观</b><div class="buttons" id="rn-appearance"><button value="auto" aria-pressed="true">跟随系统</button><button value="light">浅色</button><button value="dark">深色</button></div></div>
+        <button class="row" data-go="tools"><i class="icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11M8 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m-8 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg></i><b>数据与维护</b><span class="sub">缓存、诊断与清理</span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
+        </div>
+        <div class="rn-settings-card support"><button class="row" id="rn-btn-sponsor-settings"><i class="icon warm"><svg class="rn-cup-icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#rn-tea-cup"/></svg></i><span><b>请作者喝杯乌龙茶</b><small>谢谢你支持这个小工具</small></span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button></div>
+        </main>
+        <main id="ai" hidden>
+        <div class="info"><i class="icon ai"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 3 2.6 7.4L20 13l-7.4 2.6L10 23l-2.6-7.4L0 13l7.4-2.6L10 3Zm9-2v6m-3-3h6"/></svg></i><div><b>DeepSeek</b><small>根据笔记标题和作者生成分类标签</small></div></div>
+        <h2>API 密钥<a class="purple" target="_blank" rel="noopener noreferrer" href="https://platform.deepseek.com/api_keys">获取密钥 <i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></i></a></h2>
+        <div class="key"><input id="rn-ai-key" type="password" autocomplete="off" placeholder="sk-…" aria-label="密钥"><button id="rn-ai-key-eye" aria-label="显示密钥"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Zm14 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg></i></button></div>
+        <p>密钥保存在本地。分类时会将笔记 ID、标题和作者名发送给 DeepSeek。</p>
+        <h2>分类模型</h2>
         <div class="rn-settings-card">
-          <div class="rn-settings-hd">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"></rect><circle cx="12" cy="5" r="2"></circle><path d="M12 7v4"></path><line x1="8" y1="16" x2="8" y2="16"></line><line x1="16" y1="16" x2="16" y2="16"></line></svg>
-            AI 智能打标设置 (DeepSeek)
-          </div>
-          <div class="rn-field">
-            <label>API Key</label>
-            <input class="rn-input rn-grow" id="rn-ai-key" type="password" placeholder="sk-..." autocomplete="off" />
-            <button class="rn-icobtn rn-mini-ico" id="rn-ai-key-eye" type="button" title="显示/隐藏密钥">
-              <svg class="rn-eye-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-            </button>
-          </div>
-          <div class="rn-field">
-            <label>模型选择</label>
-            <select class="rn-select rn-grow" id="rn-ai-model">
-              <option value="deepseek-flash">DeepSeek Flash（推荐）</option>
-              <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
-            </select>
-          </div>
-          <div class="rn-row rn-settings-actions">
-            <button class="rn-btn rn-mini" id="rn-ai-test" type="button" title="用一条示例笔记验证连接和分类结果">测试连接</button>
-            <button class="rn-btn rn-mini" id="rn-ai-save" type="button">保存密钥</button>
-            <button class="rn-btn rn-mini" id="rn-ai-clear" type="button" title="清空主标签、手动修改和清理建议">清空标签</button>
-          </div>
-          <div class="rn-note rn-ai-note">
-            输入密钥后自动静默保存，直接请求 DeepSeek 官方接口。<br>
-            401 表示密钥认证失败，402 表示余额不足。<a href="https://platform.deepseek.com/api_keys" target="_blank" class="rn-link">获取 DeepSeek Key ↗</a>
-          </div>
+        <label class="model">DeepSeek Flash <span class="pill">推荐</span><input name="model" type="radio" value="deepseek-flash" checked></label>
+        <label class="model">DeepSeek V4 Pro<input name="model" type="radio" value="deepseek-v4-pro"></label>
         </div>
-
-        <div class="rn-settings-card">
-          <div class="rn-settings-hd">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"></circle><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"></circle><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"></circle><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"></circle><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.563-2.512 5.563-5.563C22 6.5 17.5 2 12 2z"></path></svg>
-            外观主题
-          </div>
-          <div class="rn-field">
-            <label>主题模式</label>
-            <select class="rn-select rn-grow" id="rn-appearance">
-              <option value="auto">跟随系统 (Auto · 默认)</option>
-              <option value="light">浅色模式 (Light)</option>
-              <option value="dark">深色模式 (Dark)</option>
-            </select>
-          </div>
+        <button class="test" id="rn-ai-test"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3v6m8-6v6M5 9h14v3a7 7 0 0 1-14 0V9Zm7 10v3"/></svg></i>测试连接</button>
+        <div class="pass" id="rn-test-result" role="status" hidden></div>
+        </main>
+        <main id="tools" hidden>
+        <h2>常用工具</h2>
+        <div class="rn-settings-card tool">
+        <button class="row" id="rn-refresh"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6"/></svg></i><span><b>刷新缓存</b><small>重新读取当前页面的笔记</small></span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
+        <button class="row" id="rn-log-diag"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9h12v12H9zM5 15H3V3h12v2"/></svg></i><span><b>诊断并复制</b><small>生成诊断日志，方便反馈问题</small></span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
         </div>
-
-        <div class="rn-settings-card">
-          <div class="rn-settings-hd">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path></svg>
-            维护与高级工具
-          </div>
-          <div class="rn-row rn-settings-actions">
-            <button class="rn-btn rn-mini" id="rn-refresh" type="button" title="清空独立缓存并重新从页面读取">刷新缓存</button>
-            <button class="rn-btn rn-mini" id="rn-undo" type="button" title="撤销最近处理的一批笔记">撤销上次</button>
-            <button class="rn-btn rn-mini" id="rn-btn-preview-milestone" type="button" title="预览达成 10/20/50/100 等彩蛋里程碑时的勋章与撒花动效">🎉 预览里程碑</button>
-            <button class="rn-btn rn-mini" id="rn-log-diag" type="button" title="一键运行全景诊断并自动复制诊断日志，方便排查">诊断并复制</button>
-            <button class="rn-btn rn-mini rn-btn-danger" id="rn-clear" type="button" title="清空本地已处理记录">清空记录</button>
-          </div>
+        <h2>清除本地数据</h2>
+        <div class="rn-settings-card tool destructive">
+        <button class="row" id="rn-ai-clear"><span><b>清空分类标签</b><small>移除所有主标签、手动修改和清理建议</small></span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
+        <button class="row" id="rn-clear"><span><b>清空处理记录</b><small>清除已处理记录、撤销历史和列表缓存</small></span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
         </div>
-
-        <div class="rn-settings-card rn-sponsor-section">
-          <div class="rn-settings-hd">
-            <svg class="rn-cup-icon rn-cup-inline" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <path d="M7 6.5C7 5.67 7.67 5 8.5 5H15.5C16.33 5 17 5.67 17 6.5V7H7V6.5Z" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.8"/>
-              <rect x="5.5" y="7" width="13" height="2.2" rx="1.1" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.6"/>
-              <path d="M6.6 9.2L7.8 19.3C7.9 20.3 8.7 21 9.7 21H14.3C15.3 21 16.1 20.3 16.2 19.3L17.4 9.2H6.6Z" fill="#1E3A8A"/>
-              <path d="M7.1 13.2C8.6 14.3 10.3 14.6 12 14C13.7 13.4 15.4 13.6 16.9 14.3L16.2 19.3C16.1 20.3 15.3 21 14.3 21H9.7C8.7 21 7.9 20.3 7.8 19.3L7.1 13.2Z" fill="#FFFFFF"/>
-              <circle cx="12" cy="11.4" r="1.1" fill="#FFFFFF"/>
-            </svg>
-            开发者心声与赞赏
-          </div>
-          <div class="rn-sponsor-panel-box">
-            <div class="rn-sponsor-text">我也是一个被 3000+ 篇收藏夹逼疯的用户。做了这个小工具，希望能帮你找回轻松刷小红书的快乐。如果你今天也觉得轻松了一点，欢迎请我喝杯乌龙茶 🧋。</div>
-            <button class="rn-btn rn-mini rn-btn-sponsor-open" id="rn-btn-sponsor-settings" type="button">
-              <svg class="rn-cup-icon rn-cup-inline" width="13" height="13" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <path d="M7 6.5C7 5.67 7.67 5 8.5 5H15.5C16.33 5 17 5.67 17 6.5V7H7V6.5Z" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.8"/>
-                <rect x="5.5" y="7" width="13" height="2.2" rx="1.1" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.6"/>
-                <path d="M6.6 9.2L7.8 19.3C7.9 20.3 8.7 21 9.7 21H14.3C15.3 21 16.1 20.3 16.2 19.3L17.4 9.2H6.6Z" fill="#1E3A8A"/>
-                <path d="M7.1 13.2C8.6 14.3 10.3 14.6 12 14C13.7 13.4 15.4 13.6 16.9 14.3L16.2 19.3C16.1 20.3 15.3 21 14.3 21H9.7C8.7 21 7.9 20.3 7.8 19.3L7.1 13.2Z" fill="#FFFFFF"/>
-                <circle cx="12" cy="11.4" r="1.1" fill="#FFFFFF"/>
-              </svg>
-              请作者喝杯乌龙茶 🧋
-            </button>
-          </div>
-        </div>
-
-        <div class="rn-note">
-          在小红书页面卡片左上角可以直接勾选（按住 Shift 支持区间多选）。真实操作已包含安全限速。
-        </div>
+        <p>这些操作只影响本地数据。清除前会再次确认。</p>
+        </main>
       </div>
     </div>
 
@@ -240,14 +203,10 @@
       <div class="rn-modal-card rn-sponsor-modal-card">
         <div class="rn-modal-hdr">
           <span class="rn-modal-title">
-            <svg class="rn-cup-icon rn-cup-inline" width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <path d="M7 6.5C7 5.67 7.67 5 8.5 5H15.5C16.33 5 17 5.67 17 6.5V7H7V6.5Z" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.8"/>
-              <rect x="5.5" y="7" width="13" height="2.2" rx="1.1" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.6"/>
-              <path d="M6.6 9.2L7.8 19.3C7.9 20.3 8.7 21 9.7 21H14.3C15.3 21 16.1 20.3 16.2 19.3L17.4 9.2H6.6Z" fill="#1E3A8A"/>
-              <path d="M7.1 13.2C8.6 14.3 10.3 14.6 12 14C13.7 13.4 15.4 13.6 16.9 14.3L16.2 19.3C16.1 20.3 15.3 21 14.3 21H9.7C8.7 21 7.9 20.3 7.8 19.3L7.1 13.2Z" fill="#FFFFFF"/>
-              <circle cx="12" cy="11.4" r="1.1" fill="#FFFFFF"/>
+            <span id="rn-refill"></span><svg class="rn-cup-icon rn-cup-inline" width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <use href="#rn-tea-cup"/>
             </svg>
-            请作者喝杯乌龙茶 🧋
+            请作者喝杯乌龙茶
           </span>
           <button class="rn-modal-close" id="rn-sponsor-close" type="button" title="关闭">&times;</button>
         </div>
@@ -255,12 +214,13 @@
           <div class="rn-sponsor-qrcode-wrap">
             <img class="rn-sponsor-qrcode" src="../../assets/sponsor.jpg" alt="微信赞赏码" />
           </div>
-          <div class="rn-sponsor-sub">微信扫一扫 · 心意不分大小<br>每一份鼓励都是持续维护更新的最大动力 ❤️</div>
+          <div class="rn-sponsor-sub"><strong>微信扫一扫，支持作者</strong>谢谢你请我喝茶，愿你的收藏夹越来越轻松。</div>
         </div>
       </div>
     </div>
   </div>
 
+  <script src="../oolo.js"></script>
   <script src="../core.js"></script>
   <script src="../ai.js"></script>
   <script src="sidepanel.js"></script>

@@ -38,8 +38,8 @@ function makeApp() {
   const html = `<!doctype html><html><body><div class="user-page">
     <div class="user-info"><button>编辑资料</button></div>
     <div class="tab-bar">
-      <div class="reds-tab-item sub-tab-list active">笔记 20</div>
-      <div class="reds-tab-item sub-tab-list">收藏 5</div>
+      <div class="reds-tab-item sub-tab-list">笔记 20</div>
+      <div class="reds-tab-item sub-tab-list active">收藏 5</div>
     </div>
     <div class="feeds-container">${cardsHtml}</div></div></body></html>`;
 
@@ -54,6 +54,7 @@ function makeApp() {
     virtualConsole: vc,
   });
   const win = dom.window;
+  win.HTMLElement.prototype.getBoundingClientRect = () => new win.DOMRect(0, 0, 220, 300);
   const store = {};
   const listeners = [];
   const calls = [];
@@ -99,7 +100,28 @@ function makeApp() {
     win.eval(fs.readFileSync(path.join(ROOT, r), 'utf8'));
   }
 
-  const shadow = () => win.document.getElementById('rn-manager-host').shadowRoot;
+  // Chrome 原生侧边栏有独立的 document，通过消息与页面交换筛选和勾选状态。
+  const read = file => fs.readFileSync(path.join(ROOT, file), 'utf8');
+  const { window: panel } = new JSDOM(read('src/sidepanel/sidepanel.html'), {
+    runScripts: 'outside-only', virtualConsole: vc,
+  });
+  let receive;
+  panel.chrome = {
+    runtime: { onMessage: { addListener: fn => { receive = fn; } } },
+    tabs: {
+      onActivated: { addListener() {} },
+      onUpdated: { addListener() {} },
+      query: async () => [{ id: 1, url: win.location.href }],
+      sendMessage: (_, msg) => new Promise(resolve => {
+        listeners.forEach(fn => fn(msg, {}, resolve));
+      }),
+    },
+  };
+  win.chrome.runtime.sendMessage = async msg => receive?.(msg);
+  panel.eval(read('src/core.js'));
+  panel.eval(read('src/sidepanel/sidepanel.js'));
+  const panelDoc = panel.document;
+  const flush = () => new Promise(resolve => setImmediate(resolve));
   const state = () => win.__rnManager.state;
 
   return {
@@ -107,24 +129,27 @@ function makeApp() {
     store,
     calls,
     errors,
-    shadow,
+    panel,
     state,
     action: (a) => listeners.forEach((fn) => fn({ type: 'RN_ACTION', action: a }, {}, () => {})),
-    rows: () => Array.from(shadow().querySelectorAll('.rn-item')),
-    text: (sel) => (shadow().querySelector(sel) || {}).textContent || '',
-    click: (sel) => shadow().querySelector(sel).click(),
+    rows: () => Array.from(panelDoc.querySelectorAll('.rn-item')),
+    text: (sel) => (panelDoc.querySelector(sel) || {}).textContent || '',
+    click: (sel) => { panelDoc.querySelector(sel).click(); return flush(); },
     clickRow: (idx) => {
-      const row = shadow().querySelectorAll('.rn-item')[idx];
-      row.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+      const row = panelDoc.querySelectorAll('.rn-item')[idx];
+      row.dispatchEvent(new panel.MouseEvent('click', { bubbles: true }));
+      return flush();
     },
     shiftClickRow: (idx) => {
-      const row = shadow().querySelectorAll('.rn-item')[idx];
-      row.dispatchEvent(new win.MouseEvent('click', { bubbles: true, shiftKey: true }));
+      const row = panelDoc.querySelectorAll('.rn-item')[idx];
+      row.dispatchEvent(new panel.MouseEvent('click', { bubbles: true, shiftKey: true }));
+      return flush();
     },
     type: (text) => {
-      const q = shadow().querySelector('#rn-q');
+      const q = panelDoc.querySelector('#rn-q');
+      q.focus();
       q.value = text;
-      q.dispatchEvent(new win.Event('input', { bubbles: true }));
+      q.dispatchEvent(new panel.Event('input', { bubbles: true }));
     },
     selectedIds: () => Array.from(state().selected.keys()),
     logs: () => state().logs.map((l) => l.kind + ' ' + l.msg).join('\n'),
@@ -157,7 +182,6 @@ function check(cond, name, detail) {
   const app = makeApp();
   await wait(300);
 
-  app.action('scan');
   const scanned = await waitFor(() => app.state().candidates.length === NOTES.length, 15000);
   check(scanned, '扫描到 ' + NOTES.length + ' 篇候选（实际 ' + app.state().candidates.length + '）');
   check(app.state().selected.size === 0, '扫描后默认不勾选任何笔记');
@@ -176,41 +200,41 @@ function check(cond, name, detail) {
   check(app.rows().length === 2, '多关键词取并集：2 行（实际 ' + app.rows().length + '）');
 
   app.type('火锅 -成都');
-  check(app.rows().length === 0, '排除词生效：0 行（实际 ' + app.rows().length + '）');
-  check(/没有匹配/.test(app.shadow().querySelector('#rn-list').textContent), '空结果有提示');
+  check(app.rows().length === 1, '带连字符的词不排除成都火锅');
 
   app.type('b04');
-  check(app.rows().length === 1, '按 id 片段搜索：1 行（实际 ' + app.rows().length + '）');
+  check(app.rows().length === 0, '笔记 ID 不参与搜索');
+  check(/未找到匹配/.test(app.panel.document.querySelector('#rn-list').textContent), '空结果有提示');
   app.type('');
   check(app.rows().length === 5, '清空搜索恢复 5 行');
 
   /* ---------- 2. 手动勾选 / Shift 区间 / 反选 ---------- */
   console.log('\n## 手动勾选与区间选择');
-  app.clickRow(1);
+  await app.clickRow(1);
   check(app.state().selected.size === 1, '点击第 2 行勾选 1 篇（实际 ' + app.state().selected.size + '）');
   check(app.rows()[1].classList.contains('rn-sel'), '第 2 行显示选中态');
-  check(app.text('#rn-s-sel') === '1', '已勾选计数为 1');
-  check(app.text('#rn-sel-count').indexOf('已选 1') === 0, '工具条显示已选 1');
-  app.clickRow(1);
+  check(app.win.__rnManager.state.els.count.textContent === '1', '已勾选计数为 1');
+  check(app.text('#rn-start').includes('1 篇'), '操作按钮显示已选 1');
+  await app.clickRow(1);
   check(app.state().selected.size === 0, '再点一次取消勾选');
 
-  app.clickRow(0);
-  app.shiftClickRow(3);
+  await app.clickRow(0);
+  await app.shiftClickRow(3);
   check(app.state().selected.size === 4, 'Shift 区间选中 0–3 共 4 篇（实际 ' + app.state().selected.size + '）');
   check(
     JSON.stringify(app.selectedIds().slice().sort()) === JSON.stringify(NOTES.slice(0, 4).map((n) => n.id).sort()),
     '区间选中的 id 正确'
   );
 
-  app.click('#rn-sel-invert');
+  await app.click('#rn-sel-invert');
   check(app.state().selected.size === 1, '反选后剩 1 篇（5 可见 - 4 已选）');
   check(app.selectedIds()[0] === NOTES[4].id, '反选留下的是第 5 行');
 
   /* ---------- 3. 只执行勾选的子集 ---------- */
   console.log('\n## 只执行勾选的子集');
-  app.click('#rn-sel-clear');
-  app.clickRow(3); // 北京书店
-  app.clickRow(4); // 广州糖水铺
+  await app.click('#rn-sel-clear');
+  await app.clickRow(3); // 北京书店
+  await app.clickRow(4); // 广州糖水铺
   check(app.state().selected.size === 2, '手动勾选 2 篇');
   check(app.text('#rn-start').indexOf('2 篇') !== -1, '开始按钮显示 2 篇（实际「' + app.text('#rn-start') + '」）');
 
@@ -229,22 +253,22 @@ function check(cond, name, detail) {
   check(app.state().selected.size === 0, '处理成功后自动取消勾选');
 
   /* ---------- 4. 已处理行不可再选 ---------- */
-  check(app.rows().filter((r) => r.classList.contains('rn-done')).length === 2, '2 行显示为已处理');
+  check(app.rows().length === 3 && !app.rows().some(r => [NOTES[3].id, NOTES[4].id].includes(r.dataset.id)), '已处理的 2 行自动隐藏');
   const before = app.state().selected.size;
-  app.clickRow(3);
-  check(app.state().selected.size === before, '点击已处理行不会改变勾选');
+  await app.panel.chrome.tabs.sendMessage(1, { type: 'RN_TOGGLE_SELECTION', noteId: NOTES[3].id });
+  check(app.state().selected.size === before, '已处理行不能通过消息重新勾选');
 
   /* ---------- 5. 搜索 → 全选命中 → 批量处理 ---------- */
   console.log('\n## 搜索结果批量处理');
   app.type('上海');
   check(app.rows().length === 1, '搜「上海」剩 1 行');
-  app.click('#rn-sel-all');
+  await app.click('#rn-sel-all');
   check(app.state().selected.size === 1, '「全选命中」只选中命中的 1 篇（实际 ' + app.state().selected.size + '）');
   check(app.text('#rn-start').indexOf('1 篇') !== -1, '开始按钮显示 1 篇（实际「' + app.text('#rn-start') + '」）');
 
   app.type('');
   check(app.state().selected.size === 1, '清空搜索后勾选仍然保留');
-  check(app.text('#rn-sel-count').indexOf('已选 1') === 0, '已选计数保持 1（实际 ' + app.text('#rn-sel-count') + '）');
+  check(app.text('#rn-start').includes('1 篇'), '已选计数保持 1（实际 ' + app.text('#rn-start') + '）');
 
   app.calls.length = 0;
   await runToEnd(app);
@@ -256,7 +280,7 @@ function check(cond, name, detail) {
 
   /* ---------- 6. 没有勾选时给明确提示 ---------- */
   console.log('\n## 空勾选保护');
-  app.click('#rn-sel-clear');
+  await app.click('#rn-sel-clear');
   app.calls.length = 0;
   app.action('start');
   await wait(600);
@@ -266,6 +290,7 @@ function check(cond, name, detail) {
   check(app.errors.length === 0, '无未捕获页面错误' + (app.errors.length ? '：' + app.errors[0] : ''));
 
   console.log('\n' + (failures.length ? 'FAILED ' + failures.length + ': ' + failures.join(' | ') : 'ALL PASS'));
+  app.panel.close();
   app.win.close();
   process.exit(failures.length ? 1 : 0);
 })().catch((e) => {

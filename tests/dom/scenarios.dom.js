@@ -29,8 +29,8 @@ function makeApp(opts) {
   const html = `<!doctype html><html><body><div class="user-page">
     <div class="user-info"><button>编辑资料</button></div>
     <div class="tab-bar">
-      <div class="reds-tab-item sub-tab-list active">笔记 12</div>
-      <div class="reds-tab-item sub-tab-list">收藏 3</div>
+      <div class="reds-tab-item sub-tab-list">笔记 12</div>
+      <div class="reds-tab-item sub-tab-list active">收藏 3</div>
       <div class="reds-tab-item sub-tab-list">点赞 2</div>
     </div>
     <div class="feeds-container">${cardsHtml}</div></div></body></html>`;
@@ -46,6 +46,7 @@ function makeApp(opts) {
     virtualConsole: vc,
   });
   const win = dom.window;
+  win.HTMLElement.prototype.getBoundingClientRect = () => new win.DOMRect(0, 0, 220, 300);
   const store = Object.assign({}, opts.seed || {});
   const listeners = [];
   const calls = [];
@@ -113,16 +114,11 @@ const waitFor = async (fn, ms = 30000, step = 100) => {
 /** 扫完列表再启动，并等本次运行真正结束（而不是靠猜时间） */
 async function scanAndStart(app, settings) {
   Object.assign(app.win.__rnManager.state.settings, { minDelay: 800, maxDelay: 800, maxPerRun: 10 }, settings || {});
-  app.action('scan');
-  const ok = await waitFor(() => app.win.__rnManager.state.candidates.length > 0, 15000);
-  if (!ok) throw new Error('扫描超时');
-  const selAll = app.win.document.getElementById('rn-manager-host').shadowRoot.getElementById('rn-sel-all');
-  selAll.click();
-  if (app.win.__rnManager.state.selected.size === 0) throw new Error('全选命中失败');
-  app.action('start');
-  await wait(400);
-  const finished = await waitFor(() => app.win.__rnManager.state.running === false, 30000);
-  if (!finished) throw new Error('运行超时');
+  const manager = app.win.__rnManager;
+  if (!await waitFor(() => manager.state.candidates.length === ids.length, 3000)) throw new Error('扫描超时');
+  manager.selectAll();
+  if (manager.state.selected.size === 0) throw new Error('全选命中失败');
+  await manager.start();
 }
 
 const failures = [];
@@ -142,6 +138,7 @@ async function scenarioRisk() {
   const st = app.win.__rnManager.state;
   check(app.calls.length === 1, '发出第一条后立刻熔断（实际请求 ' + app.calls.length + ' 次）');
   check(st.stats.risk === true, '标记为风控熔断');
+  check(st.batchResult?.status.includes('风控') && !st.batchResult.quote && st.batchResult.remaining === 3, '中断显示未处理篇数，不显示庆祝文案');
   check(st.processed.uncollect.length === 0, '熔断时不计入已处理');
   check((app.store['rn:history'] || []).length === 0, '不写撤销历史');
   check(/风控/.test(app.logs()), '日志里明确提示风控');
@@ -156,11 +153,14 @@ async function scenarioUndo() {
   await scanAndStart(app, { dryRun: false });
   check(app.calls.length === 3, '先完成 3 条取消（实际 ' + app.calls.length + '）');
 
+  const result = app.win.__rnManager.fullPublicState().batchResult;
+  check(result?.ok === 3 && result.remaining === 0 && result.quote.includes('3'), '成功后保留批量结果与寄语');
   app.calls.length = 0;
   app.action('undo');
   await wait(400);
   const undone = await waitFor(() => app.win.__rnManager.state.running === false, 30000);
   check(undone, '撤销流程结束');
+  check(!app.win.__rnManager.state.batchResult, '撤销后移除旧结果');
 
   const paths = app.calls.map((c) => c.path);
   check(app.calls.length === 3, '撤销发出 3 次请求（实际 ' + app.calls.length + '）');
@@ -186,7 +186,28 @@ async function scenarioSkipProcessed() {
   app.win.close();
 }
 
+async function scenarioLegacyScan() {
+  const app = makeApp({ seed: { 'rn:settings': { autoScroll: false, maxPerRun: 30 } } });
+  const state = app.win.__rnManager.state;
+  await waitFor(() => state.candidates.length === ids.length, 3000);
+  const cached = Array.from({ length: 90 }, (_, i) => ({ id: String(i).padStart(24, '0'), title: '已读取' + i }));
+  const expectedIds = new Set([...cached.map(note => note.id), ...ids]);
+  state.candidates = state.modeCache.uncollect = cached.slice();
+  let scrolled = false;
+  app.win.scrollBy = (_, dy) => { if (dy > 0) scrolled = true; };
+  app.action('scan');
+  check(await waitFor(() => scrolled, 3000), '旧设置关闭滚动时，点击读取仍会继续加载超过 90 篇的列表');
+  app.action('stop');
+  check(await waitFor(() => !state.running, 3000), '可以停止读取');
+  const retained = new Set(state.candidates.map(note => note.id));
+  check(retained.size === expectedIds.size && [...expectedIds].every(id => retained.has(id)),
+    '停止后保留已有缓存和新读到的笔记', '实际保留 ' + retained.size + ' 篇');
+  check(app.calls.length === 0 && state.selected.size === 0, '读取不勾选或清理笔记');
+  app.win.close();
+}
+
 (async () => {
+  await scenarioLegacyScan();
   await scenarioRisk();
   await scenarioUndo();
   await scenarioSkipProcessed();

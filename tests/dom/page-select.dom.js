@@ -37,8 +37,8 @@ function makeApp() {
   const html = `<!doctype html><html><body><div class="user-page">
     <div class="user-info"><button>编辑资料</button></div>
     <div class="tab-bar">
-      <div class="reds-tab-item sub-tab-list active">笔记 20</div>
-      <div class="reds-tab-item sub-tab-list">收藏 5</div>
+      <div class="reds-tab-item sub-tab-list">笔记 20</div>
+      <div class="reds-tab-item sub-tab-list active">收藏 5</div>
     </div>
     <div class="feeds-container">${NOTES.map(cardHtml).join('')}</div></div></body></html>`;
 
@@ -53,8 +53,13 @@ function makeApp() {
     virtualConsole: vc,
   });
   const win = dom.window;
+  // jsdom 不做布局，给模拟的收藏卡片提供可见尺寸。
+  win.HTMLElement.prototype.getBoundingClientRect = function () {
+    return new win.DOMRect(0, 0, 220, 300);
+  };
   const store = {};
   const listeners = [];
+  let onConnect;
   const calls = [];
 
   win.chrome = {
@@ -68,7 +73,11 @@ function makeApp() {
         set: (obj) => { Object.assign(store, obj); return Promise.resolve(); },
       },
     },
-    runtime: { onMessage: { addListener: (f) => listeners.push(f) }, sendMessage: () => Promise.resolve() },
+    runtime: {
+      onConnect: { addListener: (f) => { onConnect = f; } },
+      onMessage: { addListener: (f) => listeners.push(f) },
+      sendMessage: () => Promise.resolve(),
+    },
   };
 
   function reply(msg, extra) {
@@ -113,10 +122,15 @@ function makeApp() {
     state,
     badges,
     cards,
+    connect: () => {
+      let disconnect;
+      onConnect({ name: 'rn-sidepanel', onDisconnect: { addListener: fn => { disconnect = fn; } } });
+      return disconnect;
+    },
     action: (a) => listeners.forEach((fn) => fn({ type: 'RN_ACTION', action: a }, {}, () => {})),
     text: (sel) => (shadow().querySelector(sel) || {}).textContent || '',
     type: (text) => {
-      listeners.forEach((fn) => fn({ type: 'RN_SET_KEYWORD', keyword: text }, {}, () => {}));
+      listeners.forEach((fn) => fn({ type: 'RN_SYNC_STACK_FILTER', keyword: text }, {}, () => {}));
     },
     clickBadge: (idx, shift) => {
       const b = badges()[idx];
@@ -151,7 +165,6 @@ function check(cond, name, detail) {
   check(app.badges()[0].getAttribute('role') === 'checkbox', '徽标有 checkbox 语义');
   check(app.badges()[0].getAttribute('aria-checked') === 'false', '默认未选中');
 
-  app.action('scan');
   const scanned = await waitFor(() => app.state().candidates.length === 5, 15000);
   check(scanned, '扫描到 5 篇候选');
 
@@ -181,8 +194,9 @@ function check(cond, name, detail) {
 
   /* ---------- 5. 页面上新出现的卡片（虚拟列表） ---------- */
   console.log('\n## 虚拟列表新增卡片');
-  const extra = { id: 'b1b2c3d4e5f60718293a4c09', title: '新刷出来的笔记' };
-  app.win.document.querySelector('.feeds-container').insertAdjacentHTML('beforeend', cardHtml(extra, 9));
+  const untitled = '<section class="note-item"><a class="cover" href="/explore/b1b2c3d4e5f60718293a4c09?xsec_token=x"></a>' +
+    '<div class="footer"><div class="author"><img alt="成都"><span class="name">成都</span></div></div></section>';
+  app.win.document.querySelector('.feeds-container').insertAdjacentHTML('beforeend', untitled);
   const grew = await waitFor(() => app.badges().length === 6, 3000);
   check(grew, '巡检自动给新卡片补上勾选框（实际 ' + app.badges().length + '）');
   app.clickBadge(5);
@@ -191,20 +205,45 @@ function check(cond, name, detail) {
 
   /* ---------- 6. 搜索时暗化不匹配的卡片 ---------- */
   console.log('\n## 搜索联动');
+  const pill = app.shadow().getElementById('rn-filter-pill');
   app.type('成都');
-  check(app.cards()[1].classList.contains('rn-card-dim') === false, '命中的卡片不暗化');
-  check(app.cards()[0].classList.contains('rn-card-dim') === true, '不命中的卡片被暗化');
+  check(pill.classList.contains('rn-show') && pill.textContent.includes('成都') && pill.textContent.includes('1/6'),
+    '长连接尚未建立时也显示搜索胶囊、标题关键词和命中数');
+  check(pill.classList.contains('rn-pill-stacked'), '有勾选时胶囊上移避开勾选栏');
+  const disconnectOld = app.connect();
+  const card = app.cards()[0];
+  const dim = () => card.querySelector(':scope > .rn-filter-mask');
+  const originalMask = dim();
+  check(!app.cards()[1].querySelector('.rn-filter-mask'), '命中的卡片不暗化');
+  check(!!app.cards()[5].querySelector('.rn-filter-mask'), '无标题时，作者名与头像描述不参与搜索');
+  check(!!originalMask, '不命中的卡片被暗化');
   check(app.badges().length === 6, '暗化不影响徽标数量');
-  app.type('');
+  const disconnectNew = app.connect();
+  disconnectOld();
+  check(dim() === originalMask, '旧连接断开不会清掉当前搜索遮罩');
+  card.className = 'note-item';
+  const mutations = [];
+  const observer = new app.win.MutationObserver(records => mutations.push(...records));
+  observer.observe(card, { subtree: true, attributes: true, childList: true });
+  await wait(1450);
+  observer.disconnect();
+  check(dim() === originalMask && mutations.length === 0, '页面重写卡片类名后，搜索保持不变跨多轮巡检不再改写卡片');
+  disconnectNew();
+  check(!dim() && !pill.classList.contains('rn-show'), '关闭侧栏立即恢复原生卡片并隐藏胶囊');
+  app.connect();
+  check(pill.classList.contains('rn-show'), '重新打开侧栏恢复仍在生效的搜索胶囊');
+  app.type('没有这个标题');
+  check(pill.classList.contains('rn-show') && pill.textContent.includes('0 篇匹配'), '零匹配时仍显示胶囊');
+  app.shadow().getElementById('rn-filter-pill-clear').click();
+  check(!dim() && !pill.classList.contains('rn-show'), '点击胶囊清空搜索并移除遮罩');
+  check(app.store['rn:settings'].keyword === '' && app.state().selected.size === 3, '清空搜索后保存状态并保留勾选');
 
   /* ---------- 7. 跑完后已处理不可再选 ---------- */
   console.log('\n## 已处理状态');
   app.state().settings.minDelay = 800;
   app.state().settings.maxDelay = 800;
   app.state().settings.maxPerRun = 10;
-  app.action('start');
-  await wait(500);
-  await waitFor(() => app.state().running === false, 30000);
+  await app.win.__rnManager.start();
   await wait(300);
 
   const doneBadges = app.badges().filter((b) => b.classList.contains('rn-done'));
@@ -216,11 +255,14 @@ function check(cond, name, detail) {
 
   /* ---------- 8. 非目标标签页不响应 ---------- */
   console.log('\n## 标签页守卫');
+  const staleBadge = app.badges()[4];
   app.win.document.querySelectorAll('.reds-tab-item')[0].click(); // 切到「笔记」
   await wait(700);
-  check(app.win.document.documentElement.getAttribute('data-rn-tab') === '0', '非收藏/赞过页时标记为不可勾选');
+  check(app.badges().length === 0 || app.win.document.documentElement.getAttribute('data-rn-tab') === '0', '非收藏/赞过页时移除或隐藏勾选框');
+  // 模拟页面复用含旧徽标的节点，仍应拒绝在原创笔记页勾选。
+  app.cards()[4].appendChild(staleBadge);
   const b2 = app.state().selected.size;
-  app.clickBadge(4);
+  staleBadge.click();
   check(app.state().selected.size === b2, '此时点徽标不会改变勾选');
   check(/先切换标签页/.test(app.logs()), '提示先切回对应列表');
 

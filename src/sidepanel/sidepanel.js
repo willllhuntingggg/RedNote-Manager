@@ -12,7 +12,7 @@ const RNAI = globalThis.RNAI;
 const $ = (id) => document.getElementById(id);
 const $$ = (sel) => Array.prototype.slice.call(document.querySelectorAll(sel));
 
-const CUP_SVG_INLINE = '<svg class="rn-cup-icon rn-cup-inline" width="12" height="12" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7 6.5C7 5.67 7.67 5 8.5 5H15.5C16.33 5 17 5.67 17 6.5V7H7V6.5Z" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.8"/><rect x="5.5" y="7" width="13" height="2.2" rx="1.1" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.6"/><path d="M6.6 9.2L7.8 19.3C7.9 20.3 8.7 21 9.7 21H14.3C15.3 21 16.1 20.3 16.2 19.3L17.4 9.2H6.6Z" fill="#1E3A8A"/><path d="M7.1 13.2C8.6 14.3 10.3 14.6 12 14C13.7 13.4 15.4 13.6 16.9 14.3L16.2 19.3C16.1 20.3 15.3 21 14.3 21H9.7C8.7 21 7.9 20.3 7.8 19.3L7.1 13.2Z" fill="#FFFFFF"/><circle cx="12" cy="11.4" r="1.1" fill="#FFFFFF"/></svg>';
+const CUP_SVG_INLINE = '<svg class="rn-cup-icon rn-cup-inline" width="16" height="16" aria-hidden="true"><use href="#rn-tea-cup"/></svg>';
 
 let activeTabId = null;
 let pollTimer = null;
@@ -24,29 +24,38 @@ let activeTagFilter = 'all';
 let isAiAnalyzing = false;
 let showProcessedNotes = false;
 let sidepanelPort = null;
+let connectedTabId = null;
 let listRenderLimit = 200;
 let currentAppearance = 'auto';
 const fixedEmptyQuotes = {};
-let lastSyncedStackMode = null;
+let composingQuery = null;
 let lastSyncedStackSig = '';
-let syncStackTimer = null;
+let pendingFilter = null;
 
-function syncCurrentFilterToStack() {
-  clearTimeout(syncStackTimer);
-  syncStackTimer = setTimeout(async function () {
-    if (!lastState) return;
-    const qEl = $('rn-q');
-    const query = qEl ? qEl.value.trim() : '';
-    const candList = getUnprocessedCandidates(lastState);
-    const filtered = getFilteredVisible(candList, query, activeTagFilter);
-    const hasFilter = !!(query || (activeTagFilter && activeTagFilter !== 'all'));
-    const ids = hasFilter ? filtered.map(function (n) { return n.id; }) : null;
-    await sendToTab('RN_SYNC_STACK_FILTER', {
-      keyword: query,
-      tag: activeTagFilter,
-      ids: ids,
-    });
-  }, 60);
+// 搜索词、标签和命中 ID 属于同一次筛选，合并发送，避免用新词配旧卡组。
+function syncCurrentFilterToStack(query, visible) {
+  if (!lastState || composingQuery !== null) return;
+  const tag = activeTagFilter;
+  const ids = (query || tag !== 'all') ? visible.map(n => n.id) : null;
+  const signature = JSON.stringify([activeTabId, lastState.mode, query, tag, ids]);
+  if (pendingFilter?.signature === signature) return;
+  clearTimeout(pendingFilter?.timer);
+  pendingFilter = null;
+  if (lastState.stackOpen && signature === lastSyncedStackSig) return;
+
+  const request = { signature };
+  pendingFilter = request;
+  request.timer = setTimeout(async function () {
+    lastSyncedStackSig = '';
+    try {
+      const result = await sendToTab('RN_SYNC_STACK_FILTER', { keyword: query, tag, ids });
+      if (pendingFilter === request && result?.ok && lastState?.stackOpen) {
+        lastSyncedStackSig = signature;
+      }
+    } finally {
+      if (pendingFilter === request) pendingFilter = null;
+    }
+  }, 120);
 }
 
 /* ============================ 外观主题管理 (Light / Dark / Auto) ============================ */
@@ -101,22 +110,36 @@ try {
   applyAppearance('auto');
 }
 
+function syncPreviewShortcut() {
+  try {
+    sidepanelPort?.postMessage({ type: 'RN_PREVIEW_SHORTCUT_ENABLED', enabled: settingsOpen });
+  } catch (e) { /* 下一次建立连接时重新同步 */ }
+}
+
 function ensurePortConnection(tabId) {
   if (typeof tabId !== 'number') return;
-  if (sidepanelPort && sidepanelPort.__tabId === tabId) return;
+  if (sidepanelPort && connectedTabId === tabId) return;
   if (sidepanelPort) {
     try { sidepanelPort.disconnect(); } catch (e) {}
     sidepanelPort = null;
   }
   try {
     if (chrome.tabs && chrome.tabs.connect) {
-      sidepanelPort = chrome.tabs.connect(tabId, { name: 'rn-sidepanel' });
-      sidepanelPort.__tabId = tabId;
-      sidepanelPort.onDisconnect.addListener(function () {
+      const port = chrome.tabs.connect(tabId, { name: 'rn-sidepanel' });
+      sidepanelPort = port;
+      connectedTabId = tabId;
+      port.onMessage?.addListener(msg => {
+        if (port !== sidepanelPort || tabId !== activeTabId || !settingsOpen) return;
+        if (msg.type === 'RN_PREVIEW_SHORTCUT' && $('rn-sponsor-modal').hidden) {
+          globalThis.previewMilestone();
+        }
+      });
+      syncPreviewShortcut();
+      port.onDisconnect.addListener(function () {
         if (chrome.runtime && chrome.runtime.lastError) {
           // 消费掉非活跃页面的断开错误，防止控制台打印噪声
         }
-        sidepanelPort = null;
+        if (sidepanelPort === port) sidepanelPort = null;
       });
     }
   } catch (e) {
@@ -128,67 +151,30 @@ function ensurePortConnection(tabId) {
 
 let isInjecting = false;
 
-let lastProfileTabId = null;
-let popupOpeningTimer = 0;
-
-function isNotePreviewTab(tab) {
-  if (!tab) return false;
-  const url = tab.url || tab.pendingUrl || '';
-  if (/xiaohongshu\.com\/(?:explore|discovery\/item|404)\b/i.test(url)) return true;
-  // 在主动呼出弹窗的 2 秒窗口期内，任何初生空白页或未就绪页面均视为主体弹窗
-  if (Date.now() - popupOpeningTimer < 2000) {
-    if (!url || url === 'about:blank' || url.startsWith('chrome://')) return true;
-  }
-  return false;
-}
+// 侧栏属于一个浏览器窗口。即使预览小窗获得焦点，仍查询原窗口的活动标签。
+let panelWindowId = null;
+let stateRequestId = 0;
 
 async function getActiveTab() {
-  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  let candidate = (tabs && tabs[0]) || null;
-  if (!candidate) {
-    const allTabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    candidate = (allTabs && allTabs[0]) || null;
+  const scope = panelWindowId === null ? { currentWindow: true } : { windowId: panelWindowId };
+  const [tab] = await chrome.tabs.query({ active: true, ...scope });
+  if (tab && typeof tab.windowId === 'number') {
+    if (panelWindowId === null) panelWindowId = tab.windowId;
+    if (tab.windowId !== panelWindowId) return null;
   }
-
-  // 核心防线：如果当前获得焦点的标签页是笔记预览弹窗或 popup 独立小窗，坚决锁定在个人主页
-  if (candidate && lastProfileTabId) {
-    let isPopup = isNotePreviewTab(candidate);
-    if (!isPopup && candidate.windowId) {
-      try {
-        const win = await chrome.windows.get(candidate.windowId);
-        if (win && win.type === 'popup') {
-          isPopup = true;
-        }
-      } catch (e) {}
-    }
-
-    if (isPopup) {
-      try {
-        const profileTab = await chrome.tabs.get(lastProfileTabId);
-        if (profileTab && profileTab.url && /xiaohongshu\.com\/user\/profile/i.test(profileTab.url)) {
-          return profileTab;
-        }
-      } catch (e) {
-        lastProfileTabId = null;
-      }
-    }
-  }
-
-  // 记录合法的个人主页标签 ID
-  if (candidate && candidate.url && /xiaohongshu\.com\/user\/profile/i.test(candidate.url)) {
-    lastProfileTabId = candidate.id;
-  }
-
-  return candidate;
+  return tab;
 }
 
-async function sendToTab(type, data) {
-  const tab = await getActiveTab();
+async function sendToTab(type, data, targetTab) {
+  const tab = targetTab || await getActiveTab();
   if (!tab || typeof tab.id !== 'number') return null;
-  activeTabId = tab.id;
-  ensurePortConnection(activeTabId);
+  const tabId = tab.id;
+  if (activeTabId !== null && activeTabId !== tabId) return null;
+  activeTabId = tabId;
+  ensurePortConnection(tabId);
   try {
-    return await chrome.tabs.sendMessage(activeTabId, Object.assign({ type: type }, data || {}));
+    const result = await chrome.tabs.sendMessage(tabId, Object.assign({ type }, data));
+    return activeTabId === tabId ? result : null;
   } catch (e) {
     const msg = (e && e.message) || String(e);
     const isConnErr = msg.includes('Receiving end does not exist') || msg.includes('Could not establish connection');
@@ -198,18 +184,19 @@ async function sendToTab(type, data) {
       isInjecting = true;
       try {
         await chrome.scripting.executeScript({
-          target: { tabId: activeTabId },
-          files: ['src/core.js', 'src/content/style.js', 'src/content/content.js'],
+          target: { tabId },
+          files: ['src/core.js', 'src/oolo.js', 'src/content/style.js', 'src/content/content.js'],
         });
         await chrome.scripting.executeScript({
-          target: { tabId: activeTabId },
+          target: { tabId },
           files: ['src/page/bridge.js'],
           world: 'MAIN',
         });
         await new Promise(function (resolve) { setTimeout(resolve, 200); });
-        ensurePortConnection(activeTabId);
-        const retryRes = await chrome.tabs.sendMessage(activeTabId, Object.assign({ type: type }, data || {}));
-        return retryRes;
+        if (activeTabId !== tabId) return null;
+        ensurePortConnection(tabId);
+        const retryRes = await chrome.tabs.sendMessage(tabId, Object.assign({ type }, data));
+        return activeTabId === tabId ? retryRes : null;
       } catch (injectErr) {
         // 动态注入受阻时静默，降级至在侧边栏提供一键刷新指引
       } finally {
@@ -225,7 +212,9 @@ async function sendToTab(type, data) {
 }
 
 async function requestState() {
+  const requestId = ++stateRequestId;
   const tab = await getActiveTab();
+  if (requestId !== stateRequestId) return;
   if (!tab || typeof tab.id !== 'number') {
     renderDisconnected('未找到激活的标签页');
     return;
@@ -240,7 +229,8 @@ async function requestState() {
     return;
   }
 
-  const res = await sendToTab('RN_GET_STATE');
+  const res = await sendToTab('RN_GET_STATE', null, tab);
+  if (requestId !== stateRequestId || tab.id !== activeTabId) return;
   if (!res || !res.ok || !res.state) {
     renderDisconnected(
       '尚未检测到小红书页面就绪（插件刚更新或页面未连接）。<br>' +
@@ -331,16 +321,20 @@ const SCAN_BTN_TITLE_BUSY = '点击停止当前自动读取/执行操作';
 
 function executeRenderDisconnected(message) {
   lastState = null;
-  const bannerTitle = $('rn-mode-title');
-  if (bannerTitle) {
-    bannerTitle.innerHTML = '已读取 <b id="rn-s-cand">–</b> 条收藏';
-  } else if ($('rn-s-cand')) {
-    $('rn-s-cand').textContent = '–';
-  }
+  stopCompanionRotation();
+  $('rn-companion-banner').hidden = true;
+  $('rn-batch-result').hidden = true;
+  clearTimeout(pendingFilter?.timer);
+  pendingFilter = null;
+  lastSyncedStackSig = '';
+  renderHeading(null, '–');
+  logWasBusy = false;
+  lastLogError = '';
+  setLogExpanded(false);
   if ($('rn-s-sel')) $('rn-s-sel').textContent = '–';
   if ($('rn-s-ok')) $('rn-s-ok').textContent = '–';
   if ($('rn-s-fail')) $('rn-s-fail').textContent = '–';
-  if ($('rn-hit')) $('rn-hit').textContent = '0/0';
+  renderFilters([], '');
   if ($('rn-sel-count')) $('rn-sel-count').textContent = '已选 0';
   if ($('rn-bar')) $('rn-bar').style.width = '0%';
   if ($('rn-start')) $('rn-start').disabled = true;
@@ -351,12 +345,11 @@ function executeRenderDisconnected(message) {
     $('rn-scan').className = 'rn-btn rn-mini rn-mode-scan-btn';
     $('rn-scan').title = SCAN_BTN_TITLE_IDLE;
   }
-  if ($('rn-undo')) $('rn-undo').disabled = true;
   if ($('rn-log-undo')) {
     $('rn-log-undo').disabled = true;
     $('rn-log-undo').hidden = true;
   }
-  if ($('rn-list')) $('rn-list').innerHTML = '<div class="rn-empty">' + message + '</div>';
+  if ($('rn-list')) updateMarkup($('rn-list'), '<div class="rn-empty">' + message + '</div>');
 
   const alert = $('rn-alert');
   if (alert) {
@@ -372,7 +365,8 @@ function applyAlert(st) {
     alert.innerHTML = '提示：当前不在你的个人主页。请进入「我的主页 → 收藏 / 赞过」后再操作。';
     alert.hidden = false;
   } else if (st.risk) {
-    alert.innerHTML = '⛔ 触发风控熔断，已停止！建议休息 30 分钟后再试。';
+    if (!$('rn-risk-cup')) alert.innerHTML = '<span id="rn-risk-cup"></span>⛔ 触发风控熔断，已停止！建议休息 30 分钟后再试。';
+    globalThis.RNOolo?.show($('rn-risk-cup'), 'risk', 48);
     alert.hidden = false;
   } else if (st.isOwnNotes) {
     alert.innerHTML = '💡 当前在「我的笔记」（原创发布）页面。受安全保护不会读取您的原创笔记，请在左侧小红书切换至「收藏」或「赞过」列表。';
@@ -430,6 +424,68 @@ function updateCompanionText() {
   }, 200);
 }
 
+const dismissedResults = new Set();
+function renderBatchFeedback(st, busy) {
+  const stats = st.stats || {};
+  const running = st.running && !st.scanning && stats.batch;
+  $('rn-companion-banner').hidden = !running;
+  if (running) {
+    const done = stats.ok + stats.fail;
+    globalThis.RNOolo?.show($('rn-working-cup'), stats.resting ? 'rest' : 'clean', 42, done / (stats.total || 1));
+    $('rn-batch-phase').textContent = stats.resting ? '批次休息中' : '正在整理';
+    $('rn-batch-count').textContent = done + ' / ' + stats.total + ' 篇';
+    $('rn-batch-progress').max = stats.total;
+    $('rn-batch-progress').value = done;
+    startCompanionRotation();
+  } else {
+    stopCompanionRotation();
+  }
+
+  const result = st.batchResult;
+  const card = $('rn-batch-result');
+  card.hidden = busy || !result || result.mode !== st.mode || dismissedResults.has(result.id);
+  if (card.hidden || card.dataset.batch === result.id) return;
+  card.dataset.batch = result.id;
+  globalThis.RNOolo?.show($('rn-result-cup'), result.quote && !st.risk ? 'done' : null, 44);
+  card.classList.toggle('rn-complete', !!result.quote);
+  $('rn-batch-title').textContent = result.status;
+  const verb = st.mode === 'unlike' ? '已取消点赞' : '已取消收藏';
+  $('rn-batch-summary').textContent = verb + ' ' + result.ok + ' 篇 · 失败 ' + result.fail + ' 篇 · 未处理 ' + result.remaining + ' 篇';
+  $('rn-batch-quote').textContent = result.quote || '可展开操作日志查看详情。';
+  $('rn-batch-tea').hidden = !result.quote;
+}
+
+function renderActivity(st) {
+  const scene = st?.risk ? null : isAiAnalyzing ? 'classify' : st?.scanning ? 'read' : null;
+  globalThis.RNOolo?.show($('rn-activity'), scene, 36);
+}
+
+function renderHeading(st, count) {
+  renderActivity(st);
+  const mode = st?.isOwnNotes ? 'notes' : st?.mode === 'unlike' ? 'unlike' : 'uncollect';
+  $('rn-mode-banner').dataset.mode = mode;
+  $('rn-mode-title').textContent = { notes: '我的笔记', unlike: '我赞过的', uncollect: '我的收藏' }[mode];
+  $('rn-s-cand').textContent = count;
+  $('rn-read-count').hidden = mode === 'notes' || isAiAnalyzing;
+}
+
+function showClassificationProgress(done, total) {
+  renderActivity(lastState);
+  const progress = $('rn-ai-progress');
+  const status = $('rn-ai-status');
+  progress.hidden = status.hidden = !isAiAnalyzing;
+  $('rn-read-count').hidden = isAiAnalyzing || !!lastState?.isOwnNotes;
+  if (!isAiAnalyzing) return;
+  if (total) {
+    progress.max = total;
+    progress.value = done;
+    status.textContent = done.toLocaleString('zh-CN') + ' / ' + total.toLocaleString('zh-CN');
+  } else {
+    progress.removeAttribute('value');
+    status.textContent = '整理主标签…';
+  }
+}
+
 function applyState(st) {
   if (!st) return;
   if (disconnectTimer) {
@@ -458,37 +514,7 @@ function applyState(st) {
   const uncollectNum = counts.uncollect !== undefined ? counts.uncollect : 0;
   const unlikeNum = counts.unlike !== undefined ? counts.unlike : 0;
 
-  const modeBanner = $('rn-mode-banner');
-  if (modeBanner) {
-    const isUnlike = st.mode === 'unlike';
-    const isOwn = !!st.isOwnNotes;
-    const bannerTitle = $('rn-mode-title');
-    const bannerSub = $('rn-mode-sub');
-    const bannerBadge = $('rn-mode-badge');
-    const bannerIcon = $('rn-mode-icon');
-    const curCount = isUnlike ? unlikeNum : uncollectNum;
-
-    const SVG_ICON_STAR = '<svg width="14" height="14" viewBox="0 0 24 24" fill="#f59e0b" stroke="#f59e0b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>';
-    const SVG_ICON_HEART = '<svg width="14" height="14" viewBox="0 0 24 24" fill="#ff2442" stroke="#ff2442" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>';
-    const SVG_ICON_NOTES = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>';
-
-    if (isOwn) {
-      if (bannerTitle) bannerTitle.textContent = '当前模式：我的笔记（安全保护）';
-      if (bannerSub) bannerSub.textContent = '请在小红书切换至「收藏」或「赞过」';
-      if (bannerBadge) bannerBadge.textContent = '';
-      if (bannerIcon) bannerIcon.innerHTML = SVG_ICON_NOTES;
-    } else if (isUnlike) {
-      if (bannerTitle) bannerTitle.innerHTML = '已读取 <b id="rn-s-cand">' + candCount + '</b> 条点赞';
-      if (bannerSub) bannerSub.textContent = '跟随网页';
-      if (bannerBadge) bannerBadge.textContent = '';
-      if (bannerIcon) bannerIcon.innerHTML = SVG_ICON_HEART;
-    } else {
-      if (bannerTitle) bannerTitle.innerHTML = '已读取 <b id="rn-s-cand">' + candCount + '</b> 条收藏';
-      if (bannerSub) bannerSub.textContent = '跟随网页';
-      if (bannerBadge) bannerBadge.textContent = '';
-      if (bannerIcon) bannerIcon.innerHTML = SVG_ICON_STAR;
-    }
-  }
+  renderHeading(st, candCount);
 
   // 兼容模式 Tab 存在时的状态同步
   $$('.rn-tab').forEach(function (btn) {
@@ -516,8 +542,9 @@ function applyState(st) {
   }
 
   // 日志区：已处理与失败统计
-  if ($('rn-s-ok')) $('rn-s-ok').textContent = String((st.stats && st.stats.ok) || processedOnPage);
-  if ($('rn-s-fail')) $('rn-s-fail').textContent = String(st.stats ? st.stats.fail : 0);
+  if ($('rn-s-ok')) $('rn-s-ok').textContent = String(st.stats?.ok ?? processedOnPage);
+  $('rn-s-fail').textContent = String(st.stats?.fail || 0);
+  $('rn-s-fail').classList.toggle('rn-bad', st.stats?.fail > 0);
 
   // 进度条
   const total = (st.stats && st.stats.total) || 0;
@@ -533,17 +560,7 @@ function applyState(st) {
   const isScanning = !!st.scanning;
   const isBusy = isRunning || isScanning;
 
-  // 执行中温情陪伴微语录轮播
-  const companionBanner = $('rn-companion-banner');
-  if (companionBanner) {
-    if (isRunning) {
-      companionBanner.hidden = false;
-      startCompanionRotation();
-    } else {
-      companionBanner.hidden = true;
-      stopCompanionRotation();
-    }
-  }
+  renderBatchFeedback(st, isBusy);
 
   if (startBtn) {
     startBtn.disabled = isRunning || isScanning || !candCount || !selCount;
@@ -566,58 +583,17 @@ function applyState(st) {
     }
   }
 
-  // 动态更新撤销按钮（设置中 + 底部操作面板，按需出现，智能匹配 Mac ⌘Z 与 Windows Ctrl+Z）
-  const undoBtns = [$('rn-undo'), $('rn-log-undo')].filter(Boolean);
-  const lastUndo = st.lastUndo;
-  const isMac = typeof navigator !== 'undefined' && (/Mac|iPhone|iPod|iPad/i.test(navigator.platform) || /Macintosh/i.test(navigator.userAgent));
-  const undoKeyLabel = isMac ? '⌘Z' : 'Ctrl+Z';
-
-  undoBtns.forEach(function (btn) {
-    const isLogUndo = btn.id === 'rn-log-undo';
-    if (isRunning || isScanning) {
-      btn.disabled = true;
-    } else if (lastUndo && lastUndo.canUndo) {
-      btn.disabled = false;
-      if (isLogUndo) {
-        btn.hidden = false;
-        btn.title = lastUndo.type === 'single'
-          ? ('撤销上一次操作（' + (lastUndo.title || lastUndo.noteId) + '） (' + undoKeyLabel + ')')
-          : ('撤销上一次操作：批量处理的 ' + lastUndo.count + ' 篇笔记 (' + undoKeyLabel + ')');
-        return;
-      }
-      const labelText = lastUndo.type === 'single'
-        ? ('撤销 (' + undoKeyLabel + ')')
-        : ('撤销 ' + lastUndo.count + '篇 (' + undoKeyLabel + ')');
-      const innerLabel = btn.querySelector('.rn-undo-label');
-      if (innerLabel) {
-        innerLabel.textContent = labelText;
-      } else {
-        btn.textContent = labelText;
-      }
-      if (lastUndo.type === 'single') {
-        btn.title = '撤销最近划走/处理的单篇笔记：' + (lastUndo.title || lastUndo.noteId) + ' (' + undoKeyLabel + ')';
-      } else {
-        btn.title = '撤销最近批量处理的 ' + lastUndo.count + ' 篇笔记 (' + undoKeyLabel + ')';
-      }
-    } else {
-      btn.disabled = true;
-      if (isLogUndo) {
-        btn.hidden = true;
-        btn.title = '当前没有可撤销的操作记录 (' + undoKeyLabel + ')';
-        return;
-      }
-      const labelText = '撤销 (' + undoKeyLabel + ')';
-      const innerLabel = btn.querySelector('.rn-undo-label');
-      if (innerLabel) {
-        innerLabel.textContent = labelText;
-      } else {
-        btn.textContent = labelText;
-      }
-      btn.title = '当前没有可撤销的操作记录 (' + undoKeyLabel + ')';
-    }
-  });
-
   const actionVerb = st.mode === 'unlike' ? '取消点赞' : '取消收藏';
+  const undo = $('rn-log-undo');
+  const lastUndo = st.lastUndo;
+  undo.hidden = undo.disabled = isBusy || !lastUndo?.canUndo;
+  if (!undo.hidden) {
+    const shortcut = /Mac|iPhone|iPod|iPad/i.test(navigator.platform) ? '⌘Z' : 'Ctrl+Z';
+    const detail = lastUndo.type === 'single' ? lastUndo.title || '1 篇' : lastUndo.count + ' 篇';
+    undo.title = '撤销上次' + actionVerb + '（' + detail + '） ' + shortcut;
+    undo.setAttribute('aria-label', undo.title);
+  }
+
   if (startBtn) {
     if (isScanning) {
       const planned = Math.min(selCount, s.maxPerRun || 30);
@@ -639,19 +615,15 @@ function applyState(st) {
   const qEl = $('rn-q');
   const qClearEl = $('rn-search-clear');
   const userEditing = qEl && document.activeElement === qEl;
-  if (!userEditing && s.keyword !== undefined && qEl && s.keyword !== qEl.value) {
+  if (!userEditing && !pendingFilter && composingQuery === null && s.keyword !== undefined && qEl && s.keyword !== qEl.value) {
     qEl.value = s.keyword;
   }
   if (qClearEl && qEl) {
     qClearEl.hidden = !qEl.value;
   }
-  const currentQuery = (qEl ? qEl.value : '').trim();
+  const currentQuery = composingQuery ?? (qEl ? qEl.value : '').trim();
 
-  // 根据当前搜索词与标签筛选过滤出展示内容
-  const visList = getFilteredVisible(candList, currentQuery, activeTagFilter);
-
-  // 搜索结果与筛选统计
-  $('rn-hit').textContent = visList.length + '/' + candCount;
+  const visList = renderFilters(candList, currentQuery);
 
   const selectedSet = new Set(st.selected || []);
   const visSelCount = visList.filter(function (n) { return selectedSet.has(n.id); }).length;
@@ -672,39 +644,68 @@ function applyState(st) {
     }
   }
 
-  // 渲染 AI 标签胶囊栏
-  renderTagChips(candList);
-
   // 渲染笔记列表（在下方展示过滤命中的笔记）
   renderList(candList, visList, st, currentQuery);
 
   // 渲染设置项
   syncSettings(s);
 
-  // 渲染日志
-  renderLogs(st.logs || []);
+  // 只在任务启动或出现新错误时展开，轮询不覆盖用户手动收起的状态。
+  const logs = st.logs || [];
+  const error = logs.findLast(entry => entry.kind === 'err');
+  const errorKey = error ? error.t + ' ' + error.msg : '';
+  if ((isBusy && !logWasBusy) || (errorKey && errorKey !== lastLogError)) setLogExpanded(true);
+  logWasBusy = isBusy;
+  lastLogError = errorKey;
+  renderLogs(logs);
 
-  // 若叠卡浏览处于开启状态，当模式切换或筛选 pool 变化时实时同步叠卡数据源
-  if (st.stackOpen) {
-    const hasFilter = !!(currentQuery || (activeTagFilter && activeTagFilter !== 'all'));
-    const curSig = (st.mode || '') + '|' + currentQuery + '|' + activeTagFilter + '|' + (hasFilter ? visList.map(function (n) { return n.id; }).join(',') : 'ALL');
-    if (st.mode !== lastSyncedStackMode || (hasFilter && curSig !== lastSyncedStackSig)) {
-      lastSyncedStackMode = st.mode;
-      lastSyncedStackSig = curSig;
-      syncCurrentFilterToStack();
-    }
-  } else {
-    lastSyncedStackMode = null;
-    lastSyncedStackSig = '';
-  }
+  if (st.stackOpen) syncCurrentFilterToStack(currentQuery, visList);
+  else lastSyncedStackSig = '';
 }
 
-function renderTagChips(candidates) {
-  const bar = $('rn-tag-filter-bar');
-  const container = $('rn-tag-chips');
-  if (!bar || !container) return;
+// 状态轮询时保留未变化的列表与标签节点，避免打断点击、滚动和键盘焦点。
+const renderedMarkup = new WeakMap();
+function updateMarkup(container, html) {
+  if (renderedMarkup.get(container) === html) return;
+  container.innerHTML = html;
+  renderedMarkup.set(container, html);
+}
 
-  const candList = candidates || [];
+function updateSearchLayout(expand = document.activeElement === $('rn-q')) {
+  const hasTags = !$('rn-find-row').hidden;
+  const hasQuery = !!$('rn-q').value.trim();
+  const expanded = expand || hasQuery || composingQuery !== null;
+  $('rn-search').hidden = hasTags && !expanded;
+  const toggle = $('rn-search-toggle');
+  toggle.setAttribute('aria-expanded', String(hasTags && expanded));
+  toggle.title = hasQuery ? '编辑搜索词' : expanded ? '收起搜索框' : '搜索笔记标题';
+}
+
+// 输入、标签变化和状态轮询共用同一份筛选范围和命中统计。
+function renderFilters(candList, query) {
+  const scopeCount = renderTagChips(candList);
+  updateSearchLayout();
+  const visible = getFilteredVisible(candList, query, activeTagFilter);
+  $('rn-hit').textContent = visible.length + '/' + scopeCount;
+  const selected = new Set(lastState?.selected || []);
+  const processed = showProcessedNotes ? new Set(lastState?.processed?.[lastState.mode] || []) : null;
+  let selectable = 0;
+  let checked = 0;
+  for (const note of visible) {
+    if (processed?.has(note.id)) continue;
+    selectable++;
+    if (selected.has(note.id)) checked++;
+  }
+  const filtered = !!query || activeTagFilter !== 'all';
+  const selectAll = $('rn-sel-all');
+  selectAll.dataset.selection = !checked ? 'none' : checked === selectable ? 'all' : 'some';
+  selectAll.textContent = filtered ? '全选命中' : '全选';
+  selectAll.title = filtered ? '勾选当前筛选命中的全部 ' + selectable + ' 篇未处理笔记' : '勾选当前列表的全部未处理笔记';
+  return visible;
+}
+
+function renderTagChips(candList) {
+  const container = $('rn-tag-chips');
   const counts = new Map();
   let unlabeled = 0;
   for (const note of candList) {
@@ -713,12 +714,15 @@ function renderTagChips(candidates) {
     else unlabeled++;
   }
 
-  if (!candList.length) {
-    bar.hidden = true;
-    return;
+  $('rn-find-row').hidden = counts.size === 0;
+  if (!counts.size) {
+    activeTagFilter = 'all';
+    updateMarkup(container, '');
+    return candList.length;
   }
 
-  bar.hidden = false;
+  const scopeCount = activeTagFilter === 'unlabeled' ? unlabeled : counts.get(activeTagFilter.slice(6));
+  if (!scopeCount) activeTagFilter = 'all';
 
   const chips = [];
 
@@ -739,12 +743,13 @@ function renderTagChips(candidates) {
       '</button>'
     );
   }
-  if (unlabeled || activeTagFilter === 'unlabeled') {
+  if (unlabeled) {
     chips.push('<button class="rn-chip' + (activeTagFilter === 'unlabeled' ? ' rn-chip-active' : '') +
       '" data-tag="unlabeled" type="button">待分类 <span class="rn-chip-cnt">' + unlabeled + '</span></button>');
   }
 
-  container.innerHTML = chips.join('');
+  updateMarkup(container, chips.join(''));
+  return scopeCount || candList.length;
 }
 
 function renderList(candidates, visible, st, query) {
@@ -763,21 +768,21 @@ function renderList(candidates, visible, st, query) {
 
   if (!candList.length) {
     if (st && st.isOwnNotes) {
-      container.innerHTML = '<div class="rn-empty">当前处于「我的笔记」页面。<br>RedNote Manager 仅管理您的收藏与赞过列表，<br>受安全保护不会读取您的原创笔记。<br>请在左侧小红书页面切换至「收藏」或「赞过」标签。</div>';
+      updateMarkup(container, '<div class="rn-empty">当前处于「我的笔记」页面。<br>RedNote Manager 仅管理您的收藏与赞过列表，<br>受安全保护不会读取您的原创笔记。<br>请在左侧小红书页面切换至「收藏」或「赞过」标签。</div>');
       return;
     }
     // 关键体验优化：如果页面上其实已经读到了笔记，但全部处于已处理状态被隐藏，明确告知用户并提供快捷操作
     if (allCandidates.length > 0) {
-      container.innerHTML = '<div class="rn-empty">' +
+      updateMarkup(container, '<div class="rn-empty">' +
         '🎉 当前页面已识别到 <b>' + allCandidates.length + '</b> 篇笔记，全部已标记为已处理（已为您自动隐藏）。<br>' +
         '如需重新查看这些笔记或再次操作，可点击下方按钮：' +
         '<div style="margin-top:12px; display:flex; gap:8px; justify-content:center;">' +
         '<button class="rn-btn rn-mini" id="rn-btn-toggle-show-processed" type="button">查看已处理笔记</button>' +
         '<button class="rn-btn rn-mini rn-btn-danger" id="rn-btn-quick-reset" type="button">清空已处理记录</button>' +
-        '</div></div>';
+        '</div></div>');
       return;
     }
-    const modeName = mode === 'unlike' ? '取消点赞' : '取消收藏';
+    const modeName = mode === 'unlike' ? '赞过' : '收藏';
     if (!fixedEmptyQuotes[mode]) {
       fixedEmptyQuotes[mode] = (typeof RNCore !== 'undefined' && RNCore.getEmotionQuote)
         ? RNCore.getEmotionQuote('empty', mode)
@@ -788,23 +793,24 @@ function renderList(candidates, visible, st, query) {
     if (existingEmpty && existingEmpty.dataset.mode === mode) {
       return;
     }
-    container.innerHTML = '<div class="rn-empty rn-empty-emotional" data-mode="' + esc(mode) + '">' +
+    updateMarkup(container, '<div class="rn-empty rn-empty-emotional" data-mode="' + esc(mode) + '">' +
       '<div class="rn-empty-quote-box">' +
       '  <div class="rn-empty-sparkle">' + (mode === 'unlike' ? '❤️' : '☕') + '</div>' +
       '  <div class="rn-empty-quote">' + esc(randomQuote) + '</div>' +
       '</div>' +
       '<div class="rn-empty-hint">' +
-      '  当前「' + modeName + '」暂无待处理数据。<br>' +
-      '  可在小红书页面自主浏览，或点击上方<b>【读取】</b>按钮自动读取。' +
+      '  「' + modeName + '」暂无待整理笔记。<br>' +
+      '  浏览小红书或点击上方<b>「读取」</b>加载笔记。' +
       '</div>' +
-      '</div>';
+      '</div>');
+    globalThis.RNOolo?.show(container.querySelector('.rn-empty-sparkle'), 'idle', 88);
     return;
   }
 
   if (!visList.length) {
     const filterName = activeTagFilter === 'unlabeled' ? '待分类' : activeTagFilter.slice(6);
     const filterHint = activeTagFilter !== 'all' ? '（当前筛选：' + esc(filterName) + '）' : '';
-    container.innerHTML = '<div class="rn-empty">未找到匹配「' + esc(query || '全部') + '」' + filterHint + ' 的笔记。<br>可按 Esc 清空搜索或点击「全部」标签查看全部 ' + candList.length + ' 篇已加载笔记。</div>';
+    updateMarkup(container, '<div class="rn-empty">未找到匹配「' + esc(query || '全部') + '」' + filterHint + ' 的笔记。<br>可按 Esc 清空搜索或点击「全部」标签查看全部 ' + candList.length + ' 篇已加载笔记。</div>');
     return;
   }
 
@@ -832,14 +838,12 @@ function renderList(candidates, visible, st, query) {
       ' title="' + esc(n.title) + (n.author ? ' · ' + esc(n.author) : '') + (isDone ? ' (已处理)' : '') + ' · ' + esc(n.id) + '">' +
       '<span class="rn-box"></span>' +
       '<div class="rn-item-main">' +
-        '<div class="rn-item-row">' +
-          '<span class="rn-nm">' + esc(titleOf(n)) + '</span>' +
-          '<a class="rn-item-link" href="' + esc(noteUrl) + '" target="_blank" rel="noopener" title="查看原文（悬浮小窗口打开）">' +
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>' +
-          '</a>' +
-        '</div>' +
+        '<span class="rn-nm">' + esc(titleOf(n)) + '</span>' +
         tagsHtml +
       '</div>' +
+      '<a class="rn-item-link" href="' + esc(noteUrl) + '" target="_blank" rel="noopener" title="查看原文（悬浮小窗口打开）">' +
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>' +
+      '</a>' +
       '</div>'
     );
   }).join('');
@@ -865,14 +869,19 @@ function renderList(candidates, visible, st, query) {
     }
   }
 
-  container.innerHTML = topNotice + itemsHtml + footerHtml;
+  updateMarkup(container, topNotice + itemsHtml + footerHtml);
 }
 
 function syncSettings(s) {
   const active = document.activeElement;
   const setVal = function (id, val) {
     const el = $(id);
-    if (el && active !== el && val !== undefined) el.value = val;
+    if (!el || val === undefined) return;
+    if (id === 'rn-appearance') {
+      el.querySelectorAll('button').forEach(btn => btn.setAttribute('aria-pressed', String(btn.value === val)));
+    } else if (active !== el) {
+      el.value = val / settingScale(id.slice(3));
+    }
   };
   setVal('rn-minDelay', s.minDelay);
   setVal('rn-maxDelay', s.maxDelay);
@@ -881,10 +890,17 @@ function syncSettings(s) {
   setVal('rn-cooldownMs', s.cooldownMs);
   setVal('rn-appearance', s.appearance || 'auto');
   applyAppearance(s.appearance || 'auto');
-  const auto = $('rn-autoScroll');
-  if (auto && active !== auto && typeof s.autoScroll === 'boolean') {
-    auto.checked = s.autoScroll;
-  }
+}
+
+let logWasBusy = false;
+let lastLogError = '';
+
+function setLogExpanded(expanded) {
+  const toggle = $('rn-log-toggle');
+  toggle.setAttribute('aria-expanded', String(expanded));
+  toggle.title = expanded ? '收起操作日志' : '展开操作日志';
+  $('rn-log-collapse').hidden = !expanded;
+  if (expanded) $('rn-log').scrollTop = $('rn-log').scrollHeight;
 }
 
 function renderLogs(logs) {
@@ -903,7 +919,7 @@ function renderLogs(logs) {
         undoHtml = '<button class="rn-line-undo-btn" data-undo-type="' + esc(l.undoType || 'single') + '" data-note-id="' + esc(l.noteId || '') + '" data-batch-id="' + esc(l.batchId || '') + '" data-mode="' + esc(l.mode || '') + '" type="button" title="' + esc(btnTitle) + '">' + esc(btnText) + '</button>';
       }
     } else if (l.isSponsor) {
-      undoHtml = '<button class="rn-line-sponsor-btn" type="button" title="请作者喝杯咖啡">' + CUP_SVG_INLINE + '<span>请喝咖啡</span></button>';
+      undoHtml = '<button class="rn-line-sponsor-btn" type="button" title="请作者喝杯乌龙茶">' + CUP_SVG_INLINE + '<span>请喝乌龙茶</span></button>';
     }
     return '<div class="rn-line' + cls + '">' +
       '<span class="rn-t">' + esc(l.t) + '</span> ' +
@@ -911,7 +927,7 @@ function renderLogs(logs) {
       (undoHtml ? undoHtml : '') +
       '</div>';
   }).join('');
-  container.innerHTML = html;
+  updateMarkup(container, html);
   const hasSponsor = logs && logs.length && logs.some(function (l) { return l.isSponsor; });
   if (wasAtBottom || hasSponsor) container.scrollTop = container.scrollHeight;
 }
@@ -920,6 +936,7 @@ function openSponsorModal() {
   const modal = $('rn-sponsor-modal');
   if (modal) {
     modal.hidden = false;
+    globalThis.RNOolo?.show($('rn-refill'), 'refill', 46);
   }
 }
 
@@ -927,20 +944,64 @@ function closeSponsorModal() {
   const modal = $('rn-sponsor-modal');
   if (modal) {
     modal.hidden = true;
+    globalThis.RNOolo?.show($('rn-refill'), null);
   }
 }
 
 /* ============================ 视图切换引擎 (平滑横向滑入/滑出收起) ============================ */
 
+function settingScale(key) {
+  return ['minDelay', 'maxDelay', 'cooldownMs'].includes(key) ? 1000 : 1;
+}
+
+function selectedModel() {
+  return document.querySelector('#ai input[name=model]:checked')?.value;
+}
+
+function updateModelName() {
+  const choice = document.querySelector('#ai input[name=model]:checked');
+  $('modelName').textContent = $('rn-ai-key').value.trim() && choice
+    ? choice.parentElement.firstChild.textContent.trim() : '未配置';
+}
+
+let settingsPage = 'settings';
+function showSettingsPage(page) {
+  const previous = settingsPage;
+  settingsPage = page;
+  const titles = { settings: '设置', ai: 'AI 分类', tools: '数据与维护' };
+  for (const id of Object.keys(titles)) $(id).hidden = id !== page;
+  $('rn-settings').querySelector('h1').textContent = titles[page];
+  if ($('rn-ai-key').type === 'text') $('rn-ai-key-eye').click();
+  if (page === 'settings' && previous !== page) {
+    document.querySelector('[data-go="' + previous + '"]').focus();
+  } else {
+    $(page).scrollTop = 0;
+    $('rn-btn-close').focus({ preventScroll: true });
+  }
+}
+
+function backFromSettings() {
+  if (settingsPage !== 'settings') return showSettingsPage('settings');
+  rnSetView('main');
+  $('rn-gear').focus();
+}
+
 function rnSetView(viewName) {
   const isSettings = viewName === 'settings';
   settingsOpen = isSettings;
-  const bodyEl = document.querySelector('.rn-body');
+  syncPreviewShortcut();
+  const bodyEl = document.querySelector('.rn-panel > .rn-body');
   const mainView = $('rn-main-view');
   const settingsView = $('rn-settings');
   const closeBtn = $('rn-btn-close') || $('rn-btn-back');
   const gearBtn = $('rn-gear');
   const scanBtn = $('rn-scan');
+  const aiBtn = $('rn-btn-ai');
+  $('rn-mode-banner').hidden = isSettings;
+  mainView.inert = isSettings;
+  settingsView.inert = !isSettings;
+  if (scanBtn) scanBtn.hidden = isSettings;
+  if (aiBtn) aiBtn.hidden = isSettings;
 
   if (isSettings) {
     if (settingsView) {
@@ -951,15 +1012,14 @@ function rnSetView(viewName) {
     if (bodyEl) {
       bodyEl.classList.add('rn-settings-open');
     }
-    if (scanBtn) scanBtn.hidden = true;
     if (gearBtn) {
       gearBtn.hidden = true;
       gearBtn.classList.add('rn-active');
     }
     if (closeBtn) closeBtn.hidden = false;
+    showSettingsPage('settings');
   } else {
     if (bodyEl) bodyEl.classList.remove('rn-settings-open');
-    if (scanBtn) scanBtn.hidden = false;
     if (gearBtn) {
       gearBtn.hidden = false;
       gearBtn.classList.remove('rn-active');
@@ -985,7 +1045,27 @@ if (typeof globalThis !== 'undefined') {
 
 /* ============================ 事件绑定 ============================ */
 
+// Side panel DevTools: previewFarewell() or previewFarewell('plane').
+globalThis.previewOolo = async function (scene) {
+  const result = await sendToTab('RN_PREVIEW_OOLO', { scene });
+  return result?.scenes || result?.reason || result?.ok || '请刷新小红书页面后重试';
+};
+
+globalThis.previewFarewell = async function (effect = 'all') {
+  const result = await sendToTab('RN_PREVIEW_FAREWELL', { effect });
+  if (result?.ok) return true;
+  const reason = result?.reason || '请重新加载扩展并刷新小红书页面';
+  showToast(reason);
+  return reason;
+};
+
 function bindEvents() {
+  $('rn-batch-dismiss').addEventListener('click', () => {
+    const card = $('rn-batch-result');
+    dismissedResults.add(card.dataset.batch);
+    card.hidden = true;
+  });
+  $('rn-batch-tea').addEventListener('click', openSponsorModal);
   // 模式状态卡片：点击平滑滚动至列表顶部（排除按钮交互）
   const modeBanner = $('rn-mode-banner');
   if (modeBanner) {
@@ -1077,14 +1157,6 @@ function bindEvents() {
     });
   }
 
-  const undoBtn = $('rn-undo');
-  if (undoBtn) {
-    undoBtn.addEventListener('click', async function () {
-      await sendToTab('RN_ACTION', { action: 'undo' });
-      requestState();
-    });
-  }
-
   const logUndoBtn = $('rn-log-undo');
   if (logUndoBtn) {
     logUndoBtn.addEventListener('click', async function () {
@@ -1093,20 +1165,9 @@ function bindEvents() {
     });
   }
 
-  // 操作记录折叠/展开控制（默认展开，可收起为笔记列表腾出空间）
-  let logExpanded = true;
-  const logToggleBtn = $('rn-log-toggle');
-  const logCollapse = $('rn-log-collapse');
-  const logArrow = $('rn-log-arrow');
-  if (logToggleBtn && logCollapse) {
-    logToggleBtn.addEventListener('click', function () {
-      logExpanded = !logExpanded;
-      logCollapse.hidden = !logExpanded;
-      if (logArrow) logArrow.textContent = logExpanded ? '▾' : '▸';
-      logToggleBtn.classList.toggle('rn-collapsed', !logExpanded);
-      logToggleBtn.title = logExpanded ? '收起操作记录' : '展开操作记录';
-    });
-  }
+  $('rn-log-toggle').addEventListener('click', function () {
+    setLogExpanded($('rn-log-collapse').hidden);
+  });
 
   const logContainer = $('rn-log');
   if (logContainer) {
@@ -1155,10 +1216,11 @@ function bindEvents() {
   }
 
   async function runDiagnosisWithFeedback(btn) {
-    const originalText = btn ? btn.textContent : '';
+    const label = btn?.querySelector('b') || btn;
+    const originalText = label?.textContent;
     if (btn) {
       btn.disabled = true;
-      btn.textContent = '正在诊断…';
+      label.textContent = '正在诊断…';
     }
     try {
       const res = await sendToTab('RN_ACTION', { action: 'diagnose' });
@@ -1177,7 +1239,7 @@ function bindEvents() {
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = originalText;
+        label.textContent = originalText;
       }
       requestState();
     }
@@ -1205,50 +1267,40 @@ function bindEvents() {
     });
   }
 
-  const previewMilestoneBtn = $('rn-btn-preview-milestone');
+  // 供侧栏开发者工具和设置页快捷键共用。仅预览，不触发成就解锁。
   let previewMilestoneIdx = 0;
-  if (previewMilestoneBtn) {
-    previewMilestoneBtn.addEventListener('click', async function () {
-      const list = (C && C.MILESTONES) || [];
-      if (!list.length) return;
-      const m = list[previewMilestoneIdx % list.length];
-      previewMilestoneIdx++;
-      const res = await sendToTab('RN_PREVIEW_MILESTONE', { milestone: m, lifetime: m.count });
-      if (!res || !res.ok) {
-        log('请先在左侧打开小红书页面以在视口中央全屏预览里程碑特效', 'warn');
-      }
-    });
+  async function previewMilestone(count) {
+    const list = C.MILESTONES;
+    const index = count === undefined ? previewMilestoneIdx : list.findIndex(m => m.count === count);
+    const milestone = list[index];
+    if (!milestone) {
+      showToast('可预览的里程碑为 ' + list.map(m => m.count).join('、') + ' 篇');
+      return false;
+    }
+    const res = await sendToTab('RN_PREVIEW_MILESTONE', { milestone, lifetime: milestone.count });
+    if (!res?.ok) {
+      showToast(res?.reason || '请先打开小红书页面，再预览里程碑特效');
+      return false;
+    }
+    previewMilestoneIdx = (index + 1) % list.length;
+    return true;
   }
+  globalThis.previewMilestone = previewMilestone;
+
 
   // 搜索筛选：本地即时响应 + 页面联动与叠卡数据完全同步
   const q = $('rn-q');
-  let qTimer = null;
 
   function doSearchLocally() {
     if (!lastState) return;
-    const query = q.value.trim();
+    const query = composingQuery ?? q.value.trim();
     const allCandidates = Array.isArray(lastState.candidates) ? lastState.candidates : [];
     const mode = lastState.mode || 'uncollect';
     const processedSet = new Set((lastState.processed && lastState.processed[mode]) || []);
     const processedOnPage = allCandidates.filter(function (n) { return processedSet.has(n.id); }).length;
 
     const candList = getUnprocessedCandidates(lastState);
-    const filtered = getFilteredVisible(candList, query, activeTagFilter);
-
-    // 立即更新命中数与已选统计
-    $('rn-hit').textContent = filtered.length + '/' + candList.length;
-
-    // 动态调整全选按钮文案：无筛选时为「全选」，有搜索或标签筛选时为「全选命中」
-    const selAllBtn = $('rn-sel-all');
-    if (selAllBtn) {
-      if (query || (activeTagFilter && activeTagFilter !== 'all')) {
-        selAllBtn.textContent = '全选命中';
-        selAllBtn.title = '勾选当前搜索/标签筛选命中的全部 ' + filtered.length + ' 篇未处理笔记';
-      } else {
-        selAllBtn.textContent = '全选';
-        selAllBtn.title = '勾选当前列表的全部未处理笔记（共 ' + candList.length + ' 篇）';
-      }
-    }
+    const filtered = renderFilters(candList, query);
     const selectedSet = new Set(lastState.selected || []);
     const visSelCount = filtered.filter(function (n) { return selectedSet.has(n.id); }).length;
     const hiddenCount = Math.max(0, selectedSet.size - visSelCount);
@@ -1262,48 +1314,82 @@ function bindEvents() {
     if (selCountEl) selCountEl.textContent = selText;
 
     // 立即在下方展示胶囊栏与搜索结果
-    renderTagChips(candList);
     renderList(candList, filtered, lastState, query);
 
-    // 立即实时向左侧页面正在浏览的叠卡同步筛选卡组
-    syncCurrentFilterToStack();
+    // 侧栏即时显示，页面端只同步最后一次筛选。
+    syncCurrentFilterToStack(query, filtered);
   }
 
   const qClear = $('rn-search-clear');
 
   function clearSearchInput() {
+    composingQuery = null;
     q.value = '';
     if (qClear) qClear.hidden = true;
-    activeTagFilter = 'all';
     doSearchLocally();
-    sendToTab('RN_SET_KEYWORD', { keyword: '' });
   }
+
+  const toggleSearch = $('rn-search-toggle');
+  toggleSearch.addEventListener('click', function () {
+    const expand = $('rn-search').hidden || !!q.value.trim();
+    updateSearchLayout(expand);
+    if (expand) q.focus();
+  });
 
   if (qClear) {
     qClear.addEventListener('click', function () {
-      clearSearchInput();
       q.focus();
+      clearSearchInput();
     });
   }
 
   if (q) {
-    q.addEventListener('input', function () {
-      if (qClear) qClear.hidden = !q.value;
-      // 1. 本地即时计算并渲染搜索结果，并同步叠卡卡组
-      doSearchLocally();
+    // 鼠标点列表时等点击命中原目标再收起，避免列表提前上移。
+    q.addEventListener('blur', function (ev) {
+      if (ev.relatedTarget === toggleSearch || document.querySelector(':active:not(html, body, #rn-q)')) return;
+      updateSearchLayout(false);
+    });
+    document.addEventListener('click', function (ev) {
+      if (!toggleSearch.contains(ev.target) && !q.value.trim() && !$('rn-search').hidden) updateSearchLayout();
+    });
 
-      // 2. 联动向小红书页面同步搜索词（暗化页面未命中的卡片）
-      clearTimeout(qTimer);
-      qTimer = setTimeout(async function () {
-        await sendToTab('RN_SET_KEYWORD', { keyword: q.value });
-      }, 120);
+    // 输入法组词期间沿用上一次确认的搜索词，轮询也不能把拼音送进叠卡。
+    q.addEventListener('compositionstart', function () {
+      composingQuery = q.value.trim();
+    });
+    q.addEventListener('compositionend', function () {
+      composingQuery = null;
+      doSearchLocally();
+    });
+    q.addEventListener('input', function (ev) {
+      if (qClear) qClear.hidden = !q.value;
+      if (!ev.isComposing && composingQuery === null) doSearchLocally();
     });
 
     q.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Escape') {
+      if (ev.key !== 'Escape' || ev.isComposing || composingQuery !== null) return;
+      if (q.value) {
+        ev.stopPropagation();
         clearSearchInput();
+      } else if (!$('rn-find-row').hidden) {
+        ev.stopPropagation();
+        toggleSearch.focus();
+        updateSearchLayout(false);
       }
     });
+  }
+
+  // 隐藏滚动条后，普通鼠标也能横向浏览标签。触控板横滑和缩放保留原生行为。
+  const tagBar = $('rn-tag-filter-bar');
+  if (tagBar) {
+    tagBar.addEventListener('wheel', function (ev) {
+      if (ev.ctrlKey || ev.shiftKey || ev.deltaX || !ev.deltaY) return;
+      const max = tagBar.scrollWidth - tagBar.clientWidth;
+      if (max <= 0 || (ev.deltaY < 0 ? tagBar.scrollLeft <= 0 : tagBar.scrollLeft >= max)) return;
+      ev.preventDefault();
+      const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? tagBar.clientWidth : 1;
+      tagBar.scrollLeft += ev.deltaY * unit;
+    }, { passive: false });
   }
 
   // 胶囊标签点击事件（支持点击激活或再次点击反选）
@@ -1360,6 +1446,8 @@ function bindEvents() {
   const stackBtn = $('rn-btn-stack');
   if (stackBtn) {
     stackBtn.addEventListener('click', async function () {
+      // Chrome 的侧栏与网页有独立焦点，避免空格再次激活打开按钮。
+      stackBtn.blur();
       const query = $('rn-q') ? $('rn-q').value.trim() : '';
       const candList = getUnprocessedCandidates(lastState);
       const filtered = getFilteredVisible(candList, query, activeTagFilter);
@@ -1370,20 +1458,13 @@ function bindEvents() {
         tag: activeTagFilter,
         ids: ids,
       });
+      if (res?.ok && res.state) applyState(res.state);
       if (!res) {
         alert('未检测到小红书页面或通信超时。\n请确认左侧网页已打开小红书（xiaohongshu.com）主页并刷新页面重试。');
       } else if (!res.ok) {
         alert(res.reason || '当前未检测到笔记卡片：\n请在小红书页面向下滚动浏览加载内容，或点击「读取列表」后再试。');
       }
     });
-  }
-
-  function refreshAiList() {
-    if (activeTagFilter !== 'all' && !getUnprocessedCandidates(lastState)
-      .some(note => C.matchesAiLabel(aiTagsCache[note.id], activeTagFilter))) {
-      activeTagFilter = 'all';
-    }
-    doSearchLocally();
   }
 
   const labelEditor = $('rn-ai-label-editor');
@@ -1401,7 +1482,7 @@ function bindEvents() {
       try {
         aiTagsCache = await RNAI.saveManualLabel(id, $('rn-ai-label-input').value);
         aiPendingIds.delete(id);
-        refreshAiList();
+        doSearchLocally();
         labelEditor.close();
       } catch (error) {
         labelError.textContent = error.message || '保存主标签失败，请重试。';
@@ -1446,7 +1527,7 @@ function bindEvents() {
 
       let cfg = (RNAI && RNAI.loadConfig) ? await RNAI.loadConfig() : null;
       if (!cfg) cfg = Object.assign({}, RNAI.DEFAULT_CONFIG);
-      const currentModel = $('rn-ai-model')?.value || cfg.model;
+      const currentModel = selectedModel() || cfg.model;
 
       // 若当前输入框有内容，且与存储不一致，自动同步并静默持久化保存
       if (cleanedInputKey) {
@@ -1463,9 +1544,10 @@ function bindEvents() {
 
       if (!cfg || !cfg.apiKey || !cfg.apiKey.trim()) {
         rnSetView('settings');
+        showSettingsPage('ai');
         const keyInput = $('rn-ai-key');
         if (keyInput) keyInput.focus();
-        alert('请先在「⚙️ 设置与维护」中填写 DeepSeek API Key 并点击保存（可前往 platform.deepseek.com 获取）。');
+        alert('请先填写 DeepSeek API 密钥。');
         return;
       }
 
@@ -1498,7 +1580,8 @@ function bindEvents() {
       aiBtn.disabled = true;
       const label = aiBtn.querySelector('span');
       const originText = 'AI 分类';
-      label.textContent = '整理主标签…';
+      label.textContent = '分类中';
+      showClassificationProgress();
 
       try {
         const previous = await RNAI.loadLabels();
@@ -1515,9 +1598,9 @@ function bindEvents() {
           label.textContent = originText;
           return;
         }
-        label.textContent = '分析中 (0/' + notesToAnalyze.length + ')';
+        showClassificationProgress(0, notesToAnalyze.length);
         const newTags = await RNAI.analyzeNotes(cfg, notesToAnalyze, function (done, total) {
-          label.textContent = '分析中 (' + done + '/' + total + ')';
+          showClassificationProgress(done, total);
         }, labels);
 
         const validCount = Object.keys(newTags).length;
@@ -1531,9 +1614,9 @@ function bindEvents() {
           if (Object.hasOwn(newTags, note.id)) aiPendingIds.delete(note.id);
           else aiPendingIds.add(note.id);
         }
-        label.textContent = pendingCount ? '待重试 ' + pendingCount : '✓ 完成打标';
+        label.textContent = pendingCount ? '待重试' : '已完成';
 
-        refreshAiList();
+        doSearchLocally();
 
         if (lastState && lastState.logs) {
           lastState.logs.push({
@@ -1553,6 +1636,7 @@ function bindEvents() {
         label.textContent = originText;
       } finally {
         isAiAnalyzing = false;
+        showClassificationProgress();
         aiBtn.classList.remove('rn-loading');
         aiBtn.disabled = false;
       }
@@ -1588,16 +1672,12 @@ function bindEvents() {
       if (lastState) applyState(lastState);
       return;
     }
-    // 点击即时预览图标：普通点击优先呼出小红书原生详情弹窗；按住 Cmd/Ctrl 键则在新标签页打开
-    const link = ev.target && ev.target.closest ? ev.target.closest('.rn-item-link') : null;
+    // 单击预览图标不触发列表勾选。
+    const link = ev.target.closest('.rn-item-link');
     if (link) {
       ev.preventDefault();
       ev.stopPropagation();
       const targetUrl = link.getAttribute('href') || link.href;
-      const itemEl = link.closest('.rn-item');
-      const noteId = itemEl ? itemEl.dataset.id : '';
-
-      // 方案 B+：统一在原窗口上方以独立悬浮小弹窗打开（不开浏览器新页签，绝不破坏主页）
       openNotePopup(targetUrl);
       return;
     }
@@ -1615,7 +1695,6 @@ function bindEvents() {
 
   function openNotePopup(targetUrl) {
     if (!targetUrl || targetUrl === '#' || targetUrl.startsWith('javascript:')) return;
-    popupOpeningTimer = Date.now();
     const availW = window.screen.availWidth || 1400;
     const availH = window.screen.availHeight || 900;
     const width = Math.min(1000, Math.max(860, Math.round(availW * 0.65)));
@@ -1665,48 +1744,68 @@ function bindEvents() {
   const closeBtn = $('rn-btn-close') || $('rn-btn-back');
   if (closeBtn) {
     closeBtn.addEventListener('click', function () {
-      rnSetView('main');
+      backFromSettings();
     });
   }
 
-  // 设置项保存
-  const settingFields = ['minDelay', 'maxDelay', 'maxPerRun', 'cooldownEvery', 'cooldownMs'];
-  settingFields.forEach(function (key) {
-    const el = $('rn-' + key);
-    if (!el) return;
-    el.addEventListener('change', async function () {
-      const patch = {};
-      patch[key] = el.value;
-      await sendToTab('RN_UPDATE_SETTINGS', { settings: patch });
-      requestState();
-    });
+  document.querySelectorAll('#rn-settings [data-go]').forEach(btn => {
+    btn.addEventListener('click', () => showSettingsPage(btn.dataset.go));
   });
 
-  const autoScrollEl = $('rn-autoScroll');
-  if (autoScrollEl) {
-    autoScrollEl.addEventListener('change', async function () {
-      await sendToTab('RN_UPDATE_SETTINGS', { settings: { autoScroll: !!autoScrollEl.checked } });
-      requestState();
+  let saves = Promise.resolve();
+  function saveChange(write) {
+    const status = $('rn-save-state');
+    status.textContent = '保存中…';
+    $('status').classList.add('busy');
+    const task = saves.then(write);
+    saves = task.catch(() => {});
+    const current = saves;
+    task.then(() => {
+      if (saves !== current) return;
+      status.textContent = '已自动保存';
+      $('status').classList.remove('busy');
+    }, () => {
+      if (saves === current) status.textContent = '保存失败，请重试';
     });
   }
 
-  const appEl = $('rn-appearance');
-  if (appEl) {
-    appEl.addEventListener('change', async function () {
-      const val = appEl.value;
-      applyAppearance(val);
-      try {
-        if (chrome && chrome.storage && chrome.storage.local) {
-          const got = await chrome.storage.local.get('rn:settings');
-          const current = (got && got['rn:settings']) || {};
-          current.appearance = val;
-          await chrome.storage.local.set({ 'rn:settings': current });
-        }
-      } catch (e) {}
-      await sendToTab('RN_UPDATE_SETTINGS', { settings: { appearance: val } });
-      requestState();
+  function saveSettingsPatch(patch) {
+    saveChange(async () => {
+      const response = await sendToTab('RN_UPDATE_SETTINGS', { settings: patch });
+      if (response?.state?.settings) {
+        syncSettings(response.state.settings);
+        if (!response.ok) throw new Error('保存设置失败');
+        return;
+      }
+      const stored = await chrome.storage.local.get('rn:settings');
+      const settings = C.clampSettings({ ...stored['rn:settings'], ...patch });
+      await chrome.storage.local.set({ 'rn:settings': settings });
+      syncSettings(settings);
     });
   }
+
+  const settingFields = ['minDelay', 'maxDelay', 'maxPerRun', 'cooldownEvery', 'cooldownMs'];
+  settingFields.forEach(key => {
+    const input = $('rn-' + key);
+    input.addEventListener('change', () => {
+      if (input.value === '') {
+        input.value = (lastState?.settings?.[key] ?? C.DEFAULTS[key]) / settingScale(key);
+        return;
+      }
+      saveSettingsPatch({ [key]: Math.round(input.valueAsNumber * settingScale(key)) });
+    });
+  });
+  $('reset').addEventListener('click', () => {
+    if (confirm('将五项清理参数恢复为默认值？外观和 AI 配置将保留。')) {
+      saveSettingsPatch(Object.fromEntries(settingFields.map(key => [key, C.DEFAULTS[key]])));
+    }
+  });
+  $('rn-appearance').querySelectorAll('button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      applyAppearance(btn.value);
+      saveSettingsPatch({ appearance: btn.value });
+    });
+  });
 
   const clearBtn = $('rn-clear');
   if (clearBtn) {
@@ -1726,83 +1825,52 @@ function bindEvents() {
       keyInput.type = isPass ? 'text' : 'password';
       const SVG_EYE = '<svg class="rn-eye-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>';
       const SVG_EYE_OFF = '<svg class="rn-eye-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>';
+      aiKeyEye.setAttribute('aria-label', isPass ? '隐藏密钥' : '显示密钥');
       aiKeyEye.innerHTML = isPass ? SVG_EYE_OFF : SVG_EYE;
     });
   }
 
-  // 监听输入框变动并自动保存，防止用户填完直接使用时因未手动点保存而读取旧配置
   const aiKeyInput = $('rn-ai-key');
-  if (aiKeyInput) {
-    const handleKeyChange = async function () {
-      const raw = aiKeyInput.value || '';
-      const cleaned = (RNAI && RNAI.cleanApiKey) ? RNAI.cleanApiKey(raw) : raw.trim();
-      if (cleaned !== raw) {
-        aiKeyInput.value = cleaned;
-      }
-      const model = $('rn-ai-model')?.value || RNAI.DEFAULT_CONFIG.model;
-      if (RNAI && RNAI.saveConfig) {
-        await RNAI.saveConfig({ apiKey: cleaned, model: model, baseUrl: 'https://api.deepseek.com' });
-      }
-    };
-    aiKeyInput.addEventListener('change', handleKeyChange);
-    aiKeyInput.addEventListener('blur', handleKeyChange);
-    aiKeyInput.addEventListener('paste', function () {
-      setTimeout(handleKeyChange, 60);
-    });
-  }
-
-  const aiModelSelect = $('rn-ai-model');
-  if (aiModelSelect) {
-    aiModelSelect.addEventListener('change', async function () {
-      const rawKey = ($('rn-ai-key') ? $('rn-ai-key').value : '');
-      const apiKey = (RNAI && RNAI.cleanApiKey) ? RNAI.cleanApiKey(rawKey) : rawKey.trim();
-      if (RNAI && RNAI.saveConfig) {
-        await RNAI.saveConfig({ apiKey: apiKey, model: aiModelSelect.value, baseUrl: 'https://api.deepseek.com' });
+  const result = $('rn-test-result');
+  function saveAiSettings() {
+    const apiKey = RNAI.cleanApiKey(aiKeyInput.value);
+    aiKeyInput.value = apiKey;
+    const model = selectedModel();
+    updateModelName();
+    result.hidden = true;
+    saveChange(async () => {
+      if (!await RNAI.saveConfig({ apiKey, model, baseUrl: 'https://api.deepseek.com' })) {
+        throw new Error('保存 AI 配置失败');
       }
     });
   }
-
-  const aiSaveBtn = $('rn-ai-save');
-  if (aiSaveBtn) {
-    aiSaveBtn.addEventListener('click', async function () {
-      const rawKey = ($('rn-ai-key') ? $('rn-ai-key').value : '');
-      const apiKey = (RNAI && RNAI.cleanApiKey) ? RNAI.cleanApiKey(rawKey) : rawKey.trim();
-      if ($('rn-ai-key')) $('rn-ai-key').value = apiKey;
-      const model = $('rn-ai-model')?.value || RNAI.DEFAULT_CONFIG.model;
-      if (RNAI && RNAI.saveConfig) {
-        const saved = await RNAI.saveConfig({ apiKey: apiKey, model: model, baseUrl: 'https://api.deepseek.com' });
-        alert(saved ? 'DeepSeek 密钥与配置已保存。' : '无法保存 DeepSeek 配置，请重试。');
-      }
-    });
-  }
+  aiKeyInput.addEventListener('change', saveAiSettings);
+  aiKeyInput.addEventListener('input', () => { result.hidden = true; });
+  $('ai').querySelectorAll('input[name=model]').forEach(input => {
+    input.addEventListener('change', saveAiSettings);
+  });
 
   const aiTestBtn = $('rn-ai-test');
-  if (aiTestBtn) {
-    aiTestBtn.addEventListener('click', async function () {
-      const rawKey = ($('rn-ai-key') ? $('rn-ai-key').value : '');
-      const apiKey = (RNAI && RNAI.cleanApiKey) ? RNAI.cleanApiKey(rawKey) : rawKey.trim();
-      if ($('rn-ai-key')) $('rn-ai-key').value = apiKey;
-      const model = $('rn-ai-model')?.value || RNAI.DEFAULT_CONFIG.model;
-      if (!apiKey) {
-        alert('请先填入 DeepSeek API Key');
-        return;
-      }
-      // 测试前先自动同步保存
-      if (RNAI && RNAI.saveConfig) {
-        await RNAI.saveConfig({ apiKey: apiKey, model: model, baseUrl: 'https://api.deepseek.com' });
-      }
-      aiTestBtn.disabled = true;
-      aiTestBtn.textContent = '测试中…';
-      const res = await RNAI.testConnection({ apiKey: apiKey, model: model });
+  aiTestBtn.addEventListener('click', async () => {
+    const apiKey = RNAI.cleanApiKey(aiKeyInput.value);
+    const model = selectedModel();
+    aiTestBtn.disabled = true;
+    result.hidden = false;
+    result.classList.remove('error');
+    result.textContent = '测试中…';
+    try {
+      if (!apiKey) throw new Error('请先填写 DeepSeek API 密钥');
+      const res = await RNAI.testConnection({ apiKey, model });
+      if (!res?.ok) throw new Error(res?.error || '连接失败，请重试');
+      result.textContent = '连接成功，示例笔记已完成分类';
+    } catch (err) {
+      result.classList.add('error');
+      result.textContent = /401/.test(err.message) ? '密钥无效，请检查后重试'
+        : /402/.test(err.message) ? 'DeepSeek 账户余额不足' : err.message;
+    } finally {
       aiTestBtn.disabled = false;
-      aiTestBtn.textContent = '测试连接';
-      if (res && res.ok) {
-        alert('连接成功。DeepSeek 已返回有效的示例分类结果。');
-      } else {
-        alert('❌ 连接失败：' + (res && res.error ? res.error : '未知错误'));
-      }
-    });
-  }
+    }
+  });
 
   const aiClearBtn = $('rn-ai-clear');
   if (aiClearBtn) {
@@ -1855,12 +1923,19 @@ function bindEvents() {
     });
   }
   window.addEventListener('keydown', function (ev) {
-    if (labelEditor?.open) return;
+    if (labelEditor?.open || ev.isComposing || composingQuery !== null) return;
+    // macOS 上 Option 会改变 ev.key，按物理键位识别。
+    if (settingsOpen && ev.code === 'KeyM' && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+      if (!sponsorModal?.hidden || document.activeElement?.matches('input, textarea, select, [contenteditable]')) return;
+      ev.preventDefault();
+      if (!ev.repeat) previewMilestone();
+      return;
+    }
     if (ev.key === 'Escape' || ev.key === 'Esc' || ev.keyCode === 27) {
       if (sponsorModal && !sponsorModal.hidden) {
         closeSponsorModal();
       } else if (settingsOpen) {
-        rnSetView('main');
+        backFromSettings();
       } else {
         sendToTab('RN_CLOSE_STACK_VIEW').then(requestState).catch(function () {});
       }
@@ -1869,46 +1944,47 @@ function bindEvents() {
     // 智能快捷键撤销 (Mac: Cmd+Z, Windows/Linux: Ctrl+Z)
     const isMac = typeof navigator !== 'undefined' && (/Mac|iPhone|iPod|iPad/i.test(navigator.platform) || /Macintosh/i.test(navigator.userAgent));
     const isUndoKey = (isMac ? ev.metaKey : ev.ctrlKey) && !ev.shiftKey && (ev.key === 'z' || ev.key === 'Z');
-    if (isUndoKey) {
+    // 侧栏仍持有键盘焦点时转发叠卡快捷键，不接管搜索框或其他控件。
+    if (lastState?.stackOpen && !settingsOpen && sponsorModal?.hidden &&
+        document.activeElement === document.body && !ev.defaultPrevented &&
+        !ev.altKey && !ev.shiftKey && (isUndoKey || (!ev.ctrlKey && !ev.metaKey &&
+          [' ', 'Enter', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)))) {
+      ev.preventDefault();
+      if (!ev.repeat || ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+        sendToTab('RN_STACK_SHORTCUT', { key: isUndoKey ? 'undo' : ev.key, repeat: ev.repeat });
+      }
+      return;
+    }
+    if (isUndoKey && !settingsOpen) {
       const activeTag = document.activeElement ? document.activeElement.tagName : '';
-      if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
+      if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && !document.activeElement?.isContentEditable &&
+          !ev.repeat && !$('rn-log-undo').disabled) {
         ev.preventDefault();
-        sendToTab('RN_ACTION', { action: 'undo' }).then(requestState);
+        $('rn-log-undo').click();
       }
     }
   });
 
   // 监听来自 content.js 的主动状态广播（保证实时性）
-  chrome.runtime.onMessage.addListener(function (msg) {
+  chrome.runtime.onMessage.addListener(function (msg, sender) {
     if (!msg || typeof msg.type !== 'string') return;
-    if (msg.type === 'RN_STATE_UPDATED' && msg.state) {
+    // 每个小红书页面启动时都会广播，包括 window.open 出来的笔记页。
+    if (sender?.tab && sender.tab.id !== activeTabId) return;
+    if ((msg.type === 'RN_STATE_UPDATED' || msg.type === 'RN_MILESTONE_UNLOCKED') && msg.state) {
       applyState(msg.state);
-    } else if (msg.type === 'RN_MILESTONE_UNLOCKED' && msg.milestone) {
-      // 页面端已在视口正中央大屏弹出里程碑成就与撒花特效，侧边栏仅在运行日志中记录喜讯
-      const m = msg.milestone;
-      log('达成里程碑成就 [' + (m.badge || '✨') + ' ' + (m.title || '') + ']！累计已断舍离 ' + (msg.lifetime || m.count) + ' 篇笔记 🌿', 'ok');
     } else if (msg.type === 'RN_FILTER_CLEARED') {
-      const qInput = $('rn-q');
-      const qClearBtn = $('rn-search-clear');
-      if (qInput) qInput.value = '';
-      if (qClearBtn) qClearBtn.hidden = true;
-      activeTagFilter = 'all';
-      doSearchLocally();
+      clearSearchInput();
     }
   });
 
   // 监听标签页切换与更新
-  chrome.tabs.onActivated.addListener(async function (activeInfo) {
-    try {
-      const tab = await chrome.tabs.get(activeInfo.tabId);
-      if (tab && lastProfileTabId) {
-        if (isNotePreviewTab(tab)) return;
-        const win = await chrome.windows.get(tab.windowId);
-        if (win && win.type === 'popup') return;
-      }
-    } catch (e) {}
-    activeTabId = activeInfo.tabId;
-    ensurePortConnection(activeTabId);
+  chrome.tabs.onActivated.addListener(function (activeInfo) {
+    if (panelWindowId !== null && activeInfo.windowId !== panelWindowId) return;
+    if (activeInfo.tabId !== activeTabId) {
+      clearTimeout(pendingFilter?.timer);
+      pendingFilter = null;
+      lastSyncedStackSig = '';
+    }
     requestState();
   });
 
@@ -1933,13 +2009,21 @@ async function initAiSettings() {
   if (RNAI && RNAI.loadConfig) {
     const cfg = await RNAI.loadConfig();
     const keyInput = $('rn-ai-key');
-    const modelSelect = $('rn-ai-model');
     if (keyInput && cfg.apiKey) keyInput.value = cfg.apiKey;
-    if (modelSelect) {
-      const supported = Array.from(modelSelect.options).some(option => option.value === cfg.model);
-      if (!supported) modelSelect.add(new Option(cfg.model, cfg.model));
-      modelSelect.value = cfg.model;
+    const options = Array.from($('ai').querySelectorAll('input[name=model]'));
+    const match = options.find(input => input.value === cfg.model);
+    if (match) match.checked = true;
+    else if (cfg.model) {
+      const label = options[0].parentElement.cloneNode(true);
+      label.querySelector('.pill').remove();
+      label.firstChild.textContent = cfg.model;
+      const input = label.querySelector('input');
+      input.value = cfg.model;
+      options[0].parentElement.parentElement.append(label);
+      input.checked = true;
     }
+    updateModelName();
+
   }
 }
 
@@ -1947,8 +2031,10 @@ async function boot() {
   if (RNAI && RNAI.loadSavedTags) {
     aiTagsCache = (await RNAI.loadSavedTags()) || {};
   }
-  bindEvents();
+  const stored = await chrome.storage?.local?.get('rn:settings').catch(() => null);
+  syncSettings(C.clampSettings(stored?.['rn:settings']));
   await initAiSettings();
+  bindEvents();
   await requestState();
   // 轮询作为兜底保活
   pollTimer = setInterval(requestState, 1000);
