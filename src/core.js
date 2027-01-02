@@ -588,7 +588,13 @@
     return !!label && filter === 'label:' + label;
   }
 
+  // 普通用户也会解压安装，只有专用开发构建允许预览。
+  function isDevBuild(manifest) {
+    return !!manifest?.version && !manifest.update_url && manifest.version_name === manifest.version + '-dev';
+  }
+
   return {
+    isDevBuild,
     MODES: MODES,
     AI_DECISION_META: AI_DECISION_META,
     normalizeAiLabel: normalizeAiLabel,

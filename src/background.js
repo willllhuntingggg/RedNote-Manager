@@ -20,7 +20,12 @@ if (chrome.sidePanel && typeof chrome.sidePanel.setPanelBehavior === 'function')
 
 chrome.runtime.onInstalled.addListener(async function () {
   try {
-    const cur = await chrome.storage.local.get(SETTINGS_KEY);
+    const cur = await chrome.storage.local.get([SETTINGS_KEY, 'rn:installedAt', 'rn:review_total', 'rn:lifetime_cleaned', 'rn:history']);
+    if (!cur['rn:installedAt']) {
+      const now = Date.now();
+      const previousUse = cur['rn:review_total'] || cur['rn:lifetime_cleaned'] || cur['rn:history']?.length;
+      await chrome.storage.local.set({ 'rn:installedAt': now, ...(previousUse ? { 'rn:lastUse': now } : {}) });
+    }
     if (!cur[SETTINGS_KEY]) {
       const defaults = self.RNCore.clampSettings(null);
       await chrome.storage.local.set({ [SETTINGS_KEY]: defaults });
@@ -33,6 +38,28 @@ chrome.runtime.onInstalled.addListener(async function () {
 
 chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (!msg || typeof msg.type !== 'string') return;
+
+  if (msg.type === 'RN_REQUEST_COLLECTION_READ' || msg.type === 'RN_TAKE_COLLECTION_READ') {
+    if (!Number.isInteger(sender.tab?.id) || !sender.url || sender.frameId !== 0) return;
+    const url = new URL(sender.url);
+    const key = 'rn:readAfterNavigation:' + sender.tab.id;
+    const session = chrome.storage.session;
+    (async () => {
+      if (msg.type === 'RN_REQUEST_COLLECTION_READ') {
+        if (!/^\/(?:explore\/?|search_result\/?)?$/.test(url.pathname) ||
+            !/^\/user\/profile\/[0-9a-f]{24}$/i.test(msg.owner)) return {};
+        await session.set({ [key]: { origin: url.origin, owner: msg.owner, at: Date.now() } });
+        return { ok: true };
+      }
+      const intent = (await session.get(key))[key];
+      if (!intent) return {};
+      await session.remove(key);
+      if (intent.origin !== url.origin || intent.owner !== url.pathname ||
+          url.searchParams.get('tab') !== 'fav' || Date.now() - intent.at > 30000) return {};
+      return { owner: intent.owner };
+    })().then(sendResponse, () => sendResponse({ ok: false }));
+    return true;
+  }
 
   if (msg.type === 'RN_OPEN_SIDE_PANEL') {
     const tabId = sender && sender.tab && sender.tab.id;

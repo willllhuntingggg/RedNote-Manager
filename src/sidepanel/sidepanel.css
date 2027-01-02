@@ -1090,9 +1090,14 @@ html[data-theme=dark] #rn-settings{color-scheme:dark;
 #rn-settings .key button { color:var(--muted) }
 #rn-settings .key:focus-within { border-color:var(--purple) }
 #rn-settings .purple { color:var(--purple);font-size:12px }
-#rn-settings .model { width:100%;font-size:12.5px;display:flex;align-items:center;gap:7px;min-height:48px;cursor:pointer;padding:10px 12px }
-#rn-settings .model+.model { border-top:1px solid var(--divider) }
-#rn-settings .model input { margin-left:auto;accent-color:var(--purple);width:15px;height:15px }
+#rn-settings #ai .ai-field { width:100%;height:40px;border:1px solid var(--line);border-radius:10px;padding:0 10px;font-size:13px;background:var(--bg);text-overflow:ellipsis;box-sizing:border-box }
+#rn-settings #rn-model:not([hidden]) + input { margin-top:8px }
+#rn-settings #ai .info b { white-space:normal }
+#rn-settings #ai .info div, #rn-settings #rn-endpoint { overflow-wrap:anywhere;min-width:0 }
+#rn-settings .ai-storage { display:flex;align-items:baseline;justify-content:space-between;gap:6px }
+#rn-settings #rn-clear-key { font-size:11px;color:var(--danger);white-space:nowrap }
+#rn-settings #ai button:disabled { opacity:.6;cursor:wait }
+#rn-settings #ai .test { margin-top:6px }
 #rn-settings .pill { font-size:10px;border-radius:5px;color:var(--purple);background:var(--lav);padding:2px 5px }
 #rn-settings .test { border-radius:10px;width:100%;color:var(--paper);font-weight:550;background:var(--ink);height:38px;margin-top:20px }
 #rn-settings .pass { padding:9px 11px;border-radius:9px;background:var(--positive);color:var(--good);margin-top:10px;display:flex;align-items:center;gap:7px;font-size:12px }

@@ -1,12 +1,4 @@
-/**
- * RedNote Manager · AI 自动打标与分类模块 (DeepSeek)
- * -------------------------------------------------------------
- * 职责：
- *   - 提供 DeepSeek API 客户端，支持自定义 API Key、模型与 Base URL
- *   - 批量对小红书笔记标题与信息进行语义分析，归纳为「主题分类」与「决策辅助属性」
- *   - 决策辅助标签：时效过期 / 营销广告 / 干货保值 / 普通浏览 / 证据不足
- *   - 本地持久化缓存标签，避免重复请求扣费
- */
+// AI 分类、个人标签和服务商配置
 (function () {
   'use strict';
 
@@ -202,24 +194,100 @@
     return model;
   }
 
-  function buildJsonRequest(model, messages, maxTokens) {
-    const body = {
-      model,
-      messages,
-      max_tokens: maxTokens,
-    };
-    if (model === 'deepseek-flash' || model === 'deepseek-v4-pro') {
+  const PROVIDERS = {
+    deepseek: { name: 'DeepSeek', baseUrl: DEFAULT_CONFIG.baseUrl, models: ['deepseek-flash', 'deepseek-v4-pro'], link: 'https://platform.deepseek.com/api_keys' },
+    qwen: { name: '通义千问 · 阿里云百炼', models: ['qwen3.5-flash', 'qwen-plus'], link: 'https://help.aliyun.com/zh/model-studio/get-api-key' },
+    siliconflow: { name: '硅基流动', baseUrl: 'https://api.siliconflow.cn/v1', models: ['deepseek-ai/DeepSeek-V4-Flash'], link: 'https://cloud.siliconflow.cn/account/ak' },
+    openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', models: ['gpt-5.4-mini'], link: 'https://platform.openai.com/api-keys' },
+    custom: { name: '自定义（OpenAI 兼容）', models: [] },
+  };
+
+  function resolveBaseUrl({provider = 'deepseek', region = 'cn-beijing', workspace = '', baseUrl = ''}) {
+    if (!Object.hasOwn(PROVIDERS, provider)) throw new Error('请选择 AI 服务商');
+    if (provider === 'qwen') {
+      if (!['cn-beijing', 'ap-southeast-1'].includes(region) ||
+          !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(workspace.trim())) {
+        throw new Error('请填写有效的百炼业务空间 ID');
+      }
+      return 'https://' + workspace.trim().toLowerCase() + '.' + region + '.maas.aliyuncs.com/compatible-mode/v1';
+    }
+    if (provider !== 'custom') return PROVIDERS[provider].baseUrl;
+    let url;
+    try { url = new URL(baseUrl.trim()); } catch {}
+    if (!url || url.protocol !== 'https:' || url.username || url.password ||
+        /[?#\\*\s]/.test(baseUrl.trim()) || /^(localhost\.?|0\.0\.0\.0|\[::1\])$/i.test(url.hostname) ||
+        url.hostname.startsWith('127.')) {
+      throw new Error('请填写 HTTPS 接口地址，不含账号、查询参数或锚点');
+    }
+    return url.href.replace(/\/+$/, '').replace(/\/chat\/completions$/, '').replace(/\/+$/, '');
+  }
+
+  function normalizeConfig(cfg = {}) {
+    const provider = cfg.provider ?? 'deepseek';
+    const baseUrl = resolveBaseUrl(cfg);
+    const model = (cfg.model ?? PROVIDERS[provider].models[0] ?? '').trim();
+    if (!model || /\s/.test(model)) throw new Error('请填写有效的模型 ID');
+    const result = { provider, baseUrl, model: provider === 'deepseek' ? resolveModel(model) : model, apiKey: cleanApiKey(cfg.apiKey || '') };
+    if (provider === 'qwen') Object.assign(result, { region: cfg.region || 'cn-beijing', workspace: cfg.workspace.trim() });
+    return result;
+  }
+
+  function hostPermission(cfg) {
+    return { origins: ['https://' + new URL(resolveBaseUrl(cfg)).hostname + '/*'] };
+  }
+
+  function buildJsonRequest({provider, model}, messages, maxTokens) {
+    const body = { model, messages };
+    if (provider === 'openai') {
+      body.max_completion_tokens = maxTokens;
+      if (/^gpt-5\.[24]/.test(model)) body.reasoning_effort = 'none';
+    } else {
+      body.max_tokens = maxTokens;
+    }
+    if (provider !== 'custom') body.response_format = { type: 'json_object' };
+    if (provider === 'deepseek' && PROVIDERS.deepseek.models.includes(model)) {
       body.thinking = { type: 'disabled' };
-      body.response_format = { type: 'json_object' };
-    } else if (!model.includes('reasoner')) {
-      body.response_format = { type: 'json_object' };
-      body.temperature = 0.2;
+    } else if (['qwen', 'siliconflow'].includes(provider) && PROVIDERS[provider].models.includes(model)) {
+      body.enable_thinking = false;
     }
     return body;
   }
 
-  function buildClassificationRequest(model, batch, maxTokens, today, labels) {
-    return buildJsonRequest(model, [
+  async function requestJson(cfg, body) {
+    if (!cfg.apiKey) throw new Error('未配置 ' + PROVIDERS[cfg.provider].name + ' API Key，请先在设置中填写');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35000);
+    try {
+      const res = await fetch(cfg.baseUrl + '/chat/completions', {
+        method: 'POST', redirect: 'error', credentials: 'omit',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.apiKey },
+        body: JSON.stringify(body), signal: controller.signal,
+      });
+      if (!res.ok) {
+        // 服务端错误可能包含密钥或笔记原文，不直接展示。
+        const hints = {
+          400: '请检查模型 ID 和接口参数', 401: '请检查 API Key 和服务地域',
+          402: '账户余额不足', 403: '请检查密钥权限和模型访问权限',
+          404: '找不到接口或模型，请检查地址和模型 ID', 429: '请求受限，请检查额度或稍后再试',
+        };
+        const error = new Error((hints[res.status] || 'AI 服务请求失败') + ' (HTTP ' + res.status + ')');
+        error.retryable = res.status >= 500 || res.status === 429;
+        throw error;
+      }
+      return await res.json();
+    } catch (error) {
+      if (error?.retryable !== undefined) throw error;
+      if (error?.name === 'SyntaxError') throw new Error('响应不是有效的 JSON，请检查接口地址');
+      const failure = new Error(controller.signal.aborted ? 'AI 请求超时，请稍后再试' : '连接失败，请检查网络和接口地址');
+      failure.retryable = true;
+      throw failure;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function buildClassificationRequest(config, batch, maxTokens, today, labels) {
+    return buildJsonRequest(config, [
       { role: 'system', content: SYSTEM_PROMPT },
       { role: 'user', content: '判定日期（本地）：' + today + '。用户标签：' + JSON.stringify(labels) +
         '。请分析以下 ' + batch.length + ' 篇小红书笔记：\n' + JSON.stringify(batch) },
@@ -272,42 +340,26 @@
       '复用已有标签，只提出已有标签无法覆盖的新用途。跳过模糊标题。禁止使用过期、广告、干货保值等清理决策作为标签。',
       '输出 JSON {"labels":[{"name":"用途名","notes":[0,1]}]}。notes 是支持该标签的样本 index，每个标签至少需要指定数量的不同样本。没有建议时返回空数组。',
     ].join('\n');
-    const body = buildJsonRequest(resolveModel(cfg.model), [
+    const config = normalizeConfig(cfg);
+    const body = buildJsonRequest(config, [
       { role: 'system', content: prompt },
       { role: 'user', content: JSON.stringify({ existing, minSupport, notes: sample }) },
     ], 2048);
-    const endpoint = (cfg.baseUrl || DEFAULT_CONFIG.baseUrl).replace(/\/+$/, '') + '/chat/completions';
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 35000);
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cleanApiKey(cfg.apiKey) },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      if (!res.ok) throw new Error('生成主标签失败（HTTP ' + res.status + '）');
-      const data = await res.json();
-      const parsed = parseAiJsonSafely(data?.choices?.[0]?.message?.content);
-      if (!Array.isArray(parsed?.labels)) throw new Error('未收到有效的主标签列表，请重试');
-      const proposed = parsed.labels.filter(item => {
-        const refs = Array.isArray(item?.notes) ? item.notes : [];
-        return new Set(refs.filter(index => Number.isInteger(index) && index >= 0 && index < count)).size >= minSupport;
-      }).map(item => item.name);
-      const additions = mergeLabels(existing, proposed).slice(existing.length, existing.length + (existing.length ? 4 : 12));
-      if (!additions.length) return existing;
-      if (typeof chrome === 'undefined' || !chrome.storage?.local) return mergeLabels(existing, additions);
-      return withTagLock(async () => {
-        const labels = mergeLabels(await loadLabels(), additions);
-        await chrome.storage.local.set({ [STORAGE_KEY_LABELS]: labels });
-        return labels;
-      });
-    } catch (error) {
-      if (error.name === 'AbortError') throw new Error('生成主标签超时，请重试');
-      throw error;
-    } finally {
-      clearTimeout(timer);
-    }
+    const data = await requestJson(config, body);
+    const parsed = parseAiJsonSafely(data?.choices?.[0]?.message?.content);
+    if (!Array.isArray(parsed?.labels)) throw new Error('未收到有效的主标签列表，请重试');
+    const proposed = parsed.labels.filter(item => {
+      const refs = Array.isArray(item?.notes) ? item.notes : [];
+      return new Set(refs.filter(index => Number.isInteger(index) && index >= 0 && index < count)).size >= minSupport;
+    }).map(item => item.name);
+    const additions = mergeLabels(existing, proposed).slice(existing.length, existing.length + (existing.length ? 4 : 12));
+    if (!additions.length) return existing;
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return mergeLabels(existing, additions);
+    return withTagLock(async () => {
+      const labels = mergeLabels(await loadLabels(), additions);
+      await chrome.storage.local.set({ [STORAGE_KEY_LABELS]: labels });
+      return labels;
+    });
   }
 
   function localDateText(date) {
@@ -377,106 +429,37 @@
     return Object.fromEntries(results);
   }
 
-  /**
-   * 使用一条示例笔记验证 DeepSeek 连接及分类响应
-   */
   async function testConnection(cfg) {
-    const config = Object.assign({}, DEFAULT_CONFIG, cfg || {});
-    const apiKey = cleanApiKey(config.apiKey);
-    if (!apiKey) {
-      return { ok: false, error: '请先填入 DeepSeek API Key' };
-    }
-
-    const endpoint = (config.baseUrl || DEFAULT_CONFIG.baseUrl).replace(/\/+$/, '') + '/chat/completions';
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-
-    const probe = { id: 'rn-test-note', title: '番茄炒蛋做法', author: '示例博主' };
-    const labels = ['家常菜做法'];
-    const today = localDateText(new Date());
-    const reqBody = buildClassificationRequest(resolveModel(config.model), [probe], 128, today, labels);
-
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + apiKey,
-        },
-        body: JSON.stringify(reqBody),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        let serverDetail = '';
-        if (errText) {
-          try {
-            const parsed = JSON.parse(errText);
-            if (parsed && parsed.error && parsed.error.message) serverDetail = parsed.error.message;
-          } catch (e) {
-            serverDetail = errText.slice(0, 150);
-          }
-        }
-
-        let errMsg = 'HTTP ' + res.status;
-        if (res.status === 401) {
-          errMsg = serverDetail
-            ? ('API Key 认证失败 (401)：' + serverDetail + '。\n请检查密钥是否有效未过期，或前往 platform.deepseek.com 重新生成')
-            : 'API Key 认证失败 (401 Unauthorized)，请检查输入的密钥是否正确有效';
-        } else if (res.status === 402) {
-          errMsg = serverDetail
-            ? ('账户余额不足 (402)：' + serverDetail)
-            : 'DeepSeek 账户余额已耗尽，请前往 platform.deepseek.com 充值';
-        } else if (res.status === 429) {
-          errMsg = serverDetail
-            ? ('请求过于频繁 (429)：' + serverDetail)
-            : 'DeepSeek 接口请求过于频繁，请稍候再试';
-        } else if (serverDetail) {
-          errMsg = serverDetail;
-        }
-        return { ok: false, error: errMsg };
-      }
-
-      const tags = readClassificationResults(await res.json(), [probe], today, labels);
+      const config = normalizeConfig(cfg);
+      const probe = { id: 'rn-test-note', title: '番茄炒蛋做法', author: '示例博主' };
+      const labels = ['家常菜做法'];
+      const today = localDateText(new Date());
+      const body = buildClassificationRequest(config, [probe], 512, today, labels);
+      const tags = readClassificationResults(await requestJson(config, body), [probe], today, labels);
       if (!Object.hasOwn(tags, probe.id)) {
-        return { ok: false, error: 'DeepSeek 已响应，但未返回有效的分类结果，请重试或检查模型设置' };
+        return { ok: false, error: '未返回有效的分类结果，请检查模型设置' };
       }
       return { ok: true };
-    } catch (e) {
-      if (e.name === 'AbortError') return { ok: false, error: '连接超时（12秒未响应）' };
-      return { ok: false, error: (e && e.message) || String(e) };
-    } finally {
-      clearTimeout(timer);
+    } catch (error) {
+      return { ok: false, error: error.message };
     }
   }
 
-  /**
-   * 将多篇笔记分批发送给 DeepSeek 进行智能归类与打标
-   * @param {Object} cfg - 配置对象 (apiKey, model, baseUrl)
-   * @param {Array} notes - 待分析笔记列表 [{ id, title, author }]
-   * @param {Function} onProgress - 进度回调 (done, total)
-   */
   async function analyzeNotes(cfg, notes, onProgress, labels) {
-    const config = Object.assign({}, DEFAULT_CONFIG, cfg || {});
-    const apiKey = cleanApiKey(config.apiKey);
-    if (!apiKey) {
-      throw new Error('未配置 DeepSeek API Key，请先在设置中填写');
-    }
-
+    const config = normalizeConfig(cfg);
+    if (!config.apiKey) throw new Error('未配置 ' + PROVIDERS[config.provider].name + ' API Key，请先在设置中填写');
     if (!Array.isArray(notes) || notes.length === 0) {
       return {};
     }
 
-    const endpoint = (config.baseUrl || DEFAULT_CONFIG.baseUrl).replace(/\/+$/, '') + '/chat/completions';
     const BATCH_SIZE = 20;
     const allResults = new Map();
     const total = notes.length;
     let completed = 0;
 
-    const model = resolveModel(config.model);
     const today = localDateText(new Date());
-    const allowedLabels = labels ?? await prepareLabels(cfg, notes, []);
+    const allowedLabels = labels ?? await prepareLabels(config, notes, []);
 
     for (let i = 0; i < notes.length; i += BATCH_SIZE) {
       const batch = notes.slice(i, i + BATCH_SIZE).map(n => ({
@@ -485,62 +468,15 @@
         author: (n.author || '').slice(0, 30),
       }));
 
-      const reqBody = buildClassificationRequest(model, batch, 2048, today, allowedLabels);
+      const reqBody = buildClassificationRequest(config, batch, 2048, today, allowedLabels);
 
       let lastErr = null;
       let batchSuccess = false;
 
       // 单次批次允许 1 次瞬态网络重试，增强抗波动韧性
       for (let attempt = 0; attempt < 2 && !batchSuccess; attempt++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 35000);
-
         try {
-          const res = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer ' + apiKey,
-            },
-            body: JSON.stringify(reqBody),
-            signal: controller.signal,
-          });
-
-          if (!res.ok) {
-            const errText = await res.text().catch(() => '');
-            let serverDetail = '';
-            if (errText) {
-              try {
-                const j = JSON.parse(errText);
-                if (j && j.error && j.error.message) serverDetail = j.error.message;
-              } catch (e) {
-                serverDetail = errText.slice(0, 150);
-              }
-            }
-
-            let errMsg = '调用 AI 失败 (HTTP ' + res.status + ')';
-            if (res.status === 401) {
-              errMsg = serverDetail
-                ? ('DeepSeek API 认证失败 (401)：' + serverDetail + '。请检查设置中的密钥是否有效未过期')
-                : 'DeepSeek API Key 验证失败 (401 Unauthorized)，请检查设置中的密钥是否有效或包含多余字符';
-              throw new Error(errMsg);
-            } else if (res.status === 402) {
-              errMsg = serverDetail
-                ? ('DeepSeek 账户余额不足 (402)：' + serverDetail)
-                : 'DeepSeek 账户余额已耗尽，请前往 platform.deepseek.com 充值';
-              throw new Error(errMsg);
-            } else if (res.status === 429) {
-              errMsg = serverDetail
-                ? ('DeepSeek 请求频率超限 (429)：' + serverDetail)
-                : 'DeepSeek 请求频率超限，请稍候再试';
-            } else if (serverDetail) {
-              errMsg = serverDetail;
-            }
-            throw new Error(errMsg);
-          }
-
-          const data = await res.json();
-          clearTimeout(timer);
+          const data = await requestJson(config, reqBody);
           const tags = readClassificationResults(data, batch, today, allowedLabels);
           const updatedAt = Date.now();
           for (const [id, tag] of Object.entries(tags)) {
@@ -549,12 +485,8 @@
 
           batchSuccess = true;
         } catch (err) {
-          clearTimeout(timer);
           lastErr = err;
-          // 致命鉴权/余额错误直接跳出，不重试
-          if (err && (String(err.message).includes('401') || String(err.message).includes('402'))) {
-            throw err;
-          }
+          if (!err.retryable) throw err;
           if (attempt === 0) {
             await new Promise(r => setTimeout(r, 1200));
           }
@@ -562,9 +494,6 @@
       }
 
       if (!batchSuccess) {
-        if (lastErr && lastErr.name === 'AbortError') {
-          throw new Error('AI 分析请求超时，请稍候再试');
-        }
         throw (lastErr || new Error('AI 分析批次失败'));
       }
 
@@ -577,42 +506,59 @@
     return Object.fromEntries(allResults);
   }
 
-  /**
-   * 从 chrome.storage.local 读取 AI 配置
-   */
-  async function loadConfig() {
-    try {
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        const res = await chrome.storage.local.get([STORAGE_KEY_CONFIG]);
-        const saved = res[STORAGE_KEY_CONFIG] || {};
-        const config = { ...DEFAULT_CONFIG, ...saved, model: resolveModel(saved.model) };
-        if (saved.model && saved.model !== config.model) {
-          // 持久化失败时，本次仍使用迁移后的模型。
-          try {
-            await chrome.storage.local.set({ [STORAGE_KEY_CONFIG]: config });
-          } catch (e) {}
-        }
-        return config;
+  const ACTIVE_PROVIDER = 'rn:ai_provider';
+  const profileKey = provider => provider === 'deepseek' ? STORAGE_KEY_CONFIG : 'rn:ai_config:' + provider;
+
+  async function loadConfig(provider) {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return normalizeConfig();
+    const {local, session} = chrome.storage;
+    provider ??= (await local.get([ACTIVE_PROVIDER]))[ACTIVE_PROVIDER] || 'deepseek';
+    const key = profileKey(provider);
+    const saved = (await local.get([key]))[key];
+    if (!saved && provider !== 'deepseek') {
+      return {provider, model: PROVIDERS[provider].models[0] || '', apiKey: '', baseUrl: PROVIDERS[provider].baseUrl || ''};
+    }
+    const config = normalizeConfig({...saved, provider});
+    if (provider === 'deepseek') {
+      if (saved?.model && saved.model !== config.model) {
+        await local.set({[key]: config}).catch(() => {});
       }
-    } catch (e) {}
-    return Object.assign({}, DEFAULT_CONFIG);
+    } else {
+      const secret = (await session.get([key]))[key];
+      config.apiKey = secret?.baseUrl === config.baseUrl && secret.model === config.model ? secret.apiKey : '';
+    }
+    return config;
   }
 
-  /**
-   * 保存 AI 配置至 chrome.storage.local
-   */
   async function saveConfig(cfg) {
-    try {
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        const toSave = { ...cfg, model: resolveModel(cfg?.model) };
-        if (toSave.apiKey !== undefined) {
-          toSave.apiKey = cleanApiKey(toSave.apiKey);
-        }
-        await chrome.storage.local.set({ [STORAGE_KEY_CONFIG]: toSave });
-        return true;
+    const config = normalizeConfig(cfg);
+    const {provider, apiKey, baseUrl, model} = config;
+    const key = profileKey(provider);
+    const {local, session} = chrome.storage;
+    if (provider === 'deepseek') {
+      await local.set({[key]: config, [ACTIVE_PROVIDER]: provider});
+    } else {
+      delete config.apiKey;
+      const previous = (await session.get([key]))[key];
+      await session.set({[key]: {apiKey, baseUrl, model}});
+      try {
+        await local.set({[key]: config, [ACTIVE_PROVIDER]: provider});
+      } catch (error) {
+        if (previous) await session.set({[key]: previous});
+        else await session.remove(key);
+        throw error;
       }
-    } catch (e) {}
-    return false;
+    }
+    return true;
+  }
+
+  async function clearKey(provider) {
+    if (provider === 'deepseek') {
+      const config = await loadConfig(provider);
+      await chrome.storage.local.set({[STORAGE_KEY_CONFIG]: {...config, apiKey: ''}});
+    } else {
+      await chrome.storage.session.remove(profileKey(provider));
+    }
   }
 
   /**
@@ -692,6 +638,7 @@
   }
 
   const RNAI = {
+    PROVIDERS, normalizeConfig, resolveBaseUrl, hostPermission, clearKey,
     DEFAULT_CONFIG: DEFAULT_CONFIG,
     DECISION_META: C.AI_DECISION_META,
     cleanApiKey: cleanApiKey,

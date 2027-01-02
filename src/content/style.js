@@ -3,7 +3,34 @@
  * ---------------------------------------------------------------
  * 作用于小红书页面本身：卡片勾选框 + 底部已选条数浮动反馈栏 + 提示浮层
  */
-globalThis.RNStyle = `
+globalThis.RNReminderStyle = `
+  #rn-reminder {
+    position:fixed; right:20px; bottom:88px; width:min(332px,calc(100vw - 40px));
+    display:flex; align-items:center; gap:8px; padding:16px 16px 16px 8px;
+    box-sizing:border-box; border:1px solid #bb814533; border-radius:22px;
+    background:#fffaf0; color:#45352c; box-shadow:0 8px 36px #38200c26;
+    font:14px/1.55 system-ui,sans-serif; text-align:left; pointer-events:auto;
+  }
+  :host([data-theme="dark"]) #rn-reminder { background:#302b29; color:#fff6e5; }
+  #rn-reminder strong { font-size:13px; color:#b55926; }
+  :host([data-theme="dark"]) #rn-reminder strong { color:#ffca88; }
+  #rn-reminder p { margin:3px 0 12px; }
+  #rn-reminder button { background:none; color:inherit; font:500 13px system-ui; cursor:pointer;
+    border:0; padding:8px 10px; border-radius:16px; }
+  #rn-reminder button:first-of-type { background:#ab4729; color:white; }
+  #rn-reminder button:hover { text-decoration:underline; }
+  @media (prefers-reduced-motion:no-preference) {
+    #rn-reminder { animation:rnHello .32s ease-out; }
+    @keyframes rnHello { from { opacity:0; transform:translateY(14px); } }
+  }
+
+  #rn-reminder strong { display:flex; align-items:center; gap:6px; padding-right:20px; }
+  #rn-reminder .rn-brand-icon { width:16px; height:16px; border-radius:4px; background:#ff3851; display:grid; place-items:center; }
+  #rn-reminder .rn-brand-icon::before { content:""; width:9px; height:9px; border:2px solid #fff; border-radius:50%;
+    background:linear-gradient(-45deg,transparent 41%,white 42% 58%,transparent 59%); }
+  #rn-reminder .rn-dismiss { position:absolute; top:6px; right:6px; padding:3px 8px; font-size:18px; }
+`;
+globalThis.RNStyle = globalThis.RNReminderStyle + `
   /* 卡片勾选框 */
   .rn-pick {
     position: absolute !important;

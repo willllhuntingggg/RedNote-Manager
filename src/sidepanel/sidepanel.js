@@ -9,6 +9,7 @@
 
 const C = globalThis.RNCore;
 const RNAI = globalThis.RNAI;
+const localBuild = C.isDevBuild(chrome.runtime.getManifest?.());
 const $ = (id) => document.getElementById(id);
 const $$ = (sel) => Array.prototype.slice.call(document.querySelectorAll(sel));
 
@@ -111,6 +112,7 @@ try {
 }
 
 function syncPreviewShortcut() {
+  if (!localBuild) return;
   try {
     sidepanelPort?.postMessage({ type: 'RN_PREVIEW_SHORTCUT_ENABLED', enabled: settingsOpen });
   } catch (e) { /* 下一次建立连接时重新同步 */ }
@@ -130,7 +132,7 @@ function ensurePortConnection(tabId) {
       connectedTabId = tabId;
       port.onMessage?.addListener(msg => {
         if (port !== sidepanelPort || tabId !== activeTabId || !settingsOpen) return;
-        if (msg.type === 'RN_PREVIEW_SHORTCUT' && $('rn-sponsor-modal').hidden) {
+        if (localBuild && msg.type === 'RN_PREVIEW_SHORTCUT' && $('rn-sponsor-modal').hidden) {
           globalThis.previewMilestone();
         }
       });
@@ -659,7 +661,12 @@ function applyState(st) {
   lastLogError = errorKey;
   renderLogs(logs);
 
-  if (st.stackOpen) syncCurrentFilterToStack(currentQuery, visList);
+  // 提醒打开的卡组已有明确范围和顺序，常规状态轮询不能将它替换为全部收藏。
+  if (st.reminderDeck) {
+    clearTimeout(pendingFilter?.timer);
+    pendingFilter = null;
+    lastSyncedStackSig = '';
+  } else if (st.stackOpen) syncCurrentFilterToStack(currentQuery, visList);
   else lastSyncedStackSig = '';
 }
 
@@ -954,20 +961,11 @@ function settingScale(key) {
   return ['minDelay', 'maxDelay', 'cooldownMs'].includes(key) ? 1000 : 1;
 }
 
-function selectedModel() {
-  return document.querySelector('#ai input[name=model]:checked')?.value;
-}
-
-function updateModelName() {
-  const choice = document.querySelector('#ai input[name=model]:checked');
-  $('modelName').textContent = $('rn-ai-key').value.trim() && choice
-    ? choice.parentElement.firstChild.textContent.trim() : '未配置';
-}
-
 let settingsPage = 'settings';
 function showSettingsPage(page) {
   const previous = settingsPage;
   settingsPage = page;
+  $('status').hidden = page === 'ai';
   const titles = { settings: '设置', ai: 'AI 分类', tools: '数据与维护' };
   for (const id of Object.keys(titles)) $(id).hidden = id !== page;
   $('rn-settings').querySelector('h1').textContent = titles[page];
@@ -1046,12 +1044,12 @@ if (typeof globalThis !== 'undefined') {
 /* ============================ 事件绑定 ============================ */
 
 // Side panel DevTools: previewFarewell() or previewFarewell('plane').
-globalThis.previewOolo = async function (scene) {
+if (localBuild) globalThis.previewOolo = async function (scene) {
   const result = await sendToTab('RN_PREVIEW_OOLO', { scene });
   return result?.scenes || result?.reason || result?.ok || '请刷新小红书页面后重试';
 };
 
-globalThis.previewFarewell = async function (effect = 'all') {
+if (localBuild) globalThis.previewFarewell = async function (effect = 'all') {
   const result = await sendToTab('RN_PREVIEW_FAREWELL', { effect });
   if (result?.ok) return true;
   const reason = result?.reason || '请重新加载扩展并刷新小红书页面';
@@ -1285,7 +1283,7 @@ function bindEvents() {
     previewMilestoneIdx = (index + 1) % list.length;
     return true;
   }
-  globalThis.previewMilestone = previewMilestone;
+  if (localBuild) globalThis.previewMilestone = previewMilestone;
 
 
   // 搜索筛选：本地即时响应 + 页面联动与叠卡数据完全同步
@@ -1521,33 +1519,19 @@ function bindEvents() {
     aiBtn.addEventListener('click', async function () {
       if (isAiAnalyzing) return;
 
-      // 动态读取输入框中的实时密钥，优先使用界面上的新输入并自动持久化，防止用户未点「保存」导致读取旧数据
-      const inputKey = ($('rn-ai-key') ? $('rn-ai-key').value : '');
-      const cleanedInputKey = (RNAI && RNAI.cleanApiKey) ? RNAI.cleanApiKey(inputKey) : inputKey.trim();
-
-      let cfg = (RNAI && RNAI.loadConfig) ? await RNAI.loadConfig() : null;
-      if (!cfg) cfg = Object.assign({}, RNAI.DEFAULT_CONFIG);
-      const currentModel = selectedModel() || cfg.model;
-
-      // 若当前输入框有内容，且与存储不一致，自动同步并静默持久化保存
-      if (cleanedInputKey) {
-        if (cleanedInputKey !== cfg.apiKey || currentModel !== cfg.model) {
-          cfg.apiKey = cleanedInputKey;
-          cfg.model = currentModel;
-          await RNAI.saveConfig(cfg);
+      let cfg;
+      try {
+        cfg = await RNAI.loadConfig();
+        if (!cfg.apiKey) throw new Error('请先填写密钥并测试启用 AI 分类。');
+        if (cfg.provider && cfg.provider !== 'deepseek' &&
+            !await chrome.permissions.contains(RNAI.hostPermission(cfg))) {
+          throw new Error('服务地址访问权限已失效，请重新测试并授权。');
         }
-        // 回写规范化后的密钥至输入框
-        if ($('rn-ai-key') && $('rn-ai-key').value !== cleanedInputKey) {
-          $('rn-ai-key').value = cleanedInputKey;
-        }
-      }
-
-      if (!cfg || !cfg.apiKey || !cfg.apiKey.trim()) {
+      } catch (error) {
         rnSetView('settings');
         showSettingsPage('ai');
-        const keyInput = $('rn-ai-key');
-        if (keyInput) keyInput.focus();
-        alert('请先填写 DeepSeek API 密钥。');
+        $('rn-ai-key').focus();
+        alert(error.message);
         return;
       }
 
@@ -1830,48 +1814,6 @@ function bindEvents() {
     });
   }
 
-  const aiKeyInput = $('rn-ai-key');
-  const result = $('rn-test-result');
-  function saveAiSettings() {
-    const apiKey = RNAI.cleanApiKey(aiKeyInput.value);
-    aiKeyInput.value = apiKey;
-    const model = selectedModel();
-    updateModelName();
-    result.hidden = true;
-    saveChange(async () => {
-      if (!await RNAI.saveConfig({ apiKey, model, baseUrl: 'https://api.deepseek.com' })) {
-        throw new Error('保存 AI 配置失败');
-      }
-    });
-  }
-  aiKeyInput.addEventListener('change', saveAiSettings);
-  aiKeyInput.addEventListener('input', () => { result.hidden = true; });
-  $('ai').querySelectorAll('input[name=model]').forEach(input => {
-    input.addEventListener('change', saveAiSettings);
-  });
-
-  const aiTestBtn = $('rn-ai-test');
-  aiTestBtn.addEventListener('click', async () => {
-    const apiKey = RNAI.cleanApiKey(aiKeyInput.value);
-    const model = selectedModel();
-    aiTestBtn.disabled = true;
-    result.hidden = false;
-    result.classList.remove('error');
-    result.textContent = '测试中…';
-    try {
-      if (!apiKey) throw new Error('请先填写 DeepSeek API 密钥');
-      const res = await RNAI.testConnection({ apiKey, model });
-      if (!res?.ok) throw new Error(res?.error || '连接失败，请重试');
-      result.textContent = '连接成功，示例笔记已完成分类';
-    } catch (err) {
-      result.classList.add('error');
-      result.textContent = /401/.test(err.message) ? '密钥无效，请检查后重试'
-        : /402/.test(err.message) ? 'DeepSeek 账户余额不足' : err.message;
-    } finally {
-      aiTestBtn.disabled = false;
-    }
-  });
-
   const aiClearBtn = $('rn-ai-clear');
   if (aiClearBtn) {
     aiClearBtn.addEventListener('click', async function () {
@@ -1896,6 +1838,41 @@ function bindEvents() {
   const sponsorModal = $('rn-sponsor-modal');
   const sponsorCloseBtn = $('rn-sponsor-close');
   const hdrSponsorBtn = $('rn-btn-sponsor-hdr');
+  const reminders = $('rn-reminders');
+  if (reminders && chrome.storage?.local) {
+    reminders.disabled = true;
+    chrome.storage.local.get(['rn:reminders']).then(values => {
+      reminders.checked = values['rn:reminders'] !== false;
+      reminders.disabled = false;
+    });
+    reminders.onchange = async () => {
+      try {
+        await chrome.storage.local.set({ 'rn:reminders': reminders.checked, ...(!reminders.checked ? { 'rn:savedTotal': null } : {}) });
+      } catch {
+        reminders.checked = !reminders.checked;
+      }
+    };
+  }
+  if (reminders && localBuild) {
+    const preview = document.createElement('button');
+    preview.type = 'button';
+    preview.className = 'row';
+    preview.innerHTML = '<b>预览收藏提醒</b><span class="sub"></span>';
+    const scenes = [['first', '首次使用'], ['return', '回访'], ['ten', '随机翻 10 篇'], ['resume', '继续回顾']];
+    let index = 0;
+    const updateLabel = () => { preview.lastElementChild.textContent = '开发版 · ' + scenes[index][1]; };
+    updateLabel();
+    preview.onclick = async () => {
+      if (lastState?.mounted === false && index > 1) index = 0;
+      preview.disabled = true;
+      const result = await globalThis.previewOolo('reminder-' + scenes[index][0])
+        .finally(() => { preview.disabled = false; });
+      if (result !== true) return showToast(result);
+      index = (index + 1) % (lastState?.mounted === false ? 2 : scenes.length);
+      updateLabel();
+    };
+    reminders.closest('.row').after(preview);
+  }
   const settingsSponsorBtn = $('rn-btn-sponsor-settings');
 
   if (hdrSponsorBtn) {
@@ -1925,7 +1902,7 @@ function bindEvents() {
   window.addEventListener('keydown', function (ev) {
     if (labelEditor?.open || ev.isComposing || composingQuery !== null) return;
     // macOS 上 Option 会改变 ev.key，按物理键位识别。
-    if (settingsOpen && ev.code === 'KeyM' && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+    if (localBuild && settingsOpen && ev.code === 'KeyM' && ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
       if (!sponsorModal?.hidden || document.activeElement?.matches('input, textarea, select, [contenteditable]')) return;
       ev.preventDefault();
       if (!ev.repeat) previewMilestone();
@@ -1971,6 +1948,7 @@ function bindEvents() {
     // 每个小红书页面启动时都会广播，包括 window.open 出来的笔记页。
     if (sender?.tab && sender.tab.id !== activeTabId) return;
     if ((msg.type === 'RN_STATE_UPDATED' || msg.type === 'RN_MILESTONE_UNLOCKED') && msg.state) {
+      if (localBuild && settingsOpen && msg.state.scanning && !lastState?.scanning) rnSetView('main');
       applyState(msg.state);
     } else if (msg.type === 'RN_FILTER_CLEARED') {
       clearSearchInput();
@@ -2006,25 +1984,148 @@ function bindEvents() {
 /* ============================ 初始化与启动 ============================ */
 
 async function initAiSettings() {
-  if (RNAI && RNAI.loadConfig) {
-    const cfg = await RNAI.loadConfig();
-    const keyInput = $('rn-ai-key');
-    if (keyInput && cfg.apiKey) keyInput.value = cfg.apiKey;
-    const options = Array.from($('ai').querySelectorAll('input[name=model]'));
-    const match = options.find(input => input.value === cfg.model);
-    if (match) match.checked = true;
-    else if (cfg.model) {
-      const label = options[0].parentElement.cloneNode(true);
-      label.querySelector('.pill').remove();
-      label.firstChild.textContent = cfg.model;
-      const input = label.querySelector('input');
-      input.value = cfg.model;
-      options[0].parentElement.parentElement.append(label);
-      input.checked = true;
-    }
-    updateModelName();
-
+  if (!RNAI?.PROVIDERS) return;
+  const provider = $('rn-provider');
+  const region = $('rn-region');
+  const workspace = $('rn-workspace');
+  const url = $('rn-base-url');
+  const model = $('rn-model');
+  const manual = $('rn-model-id');
+  const key = $('rn-ai-key');
+  const test = $('rn-ai-test');
+  const clear = $('rn-clear-key');
+  const result = $('rn-test-result');
+  const link = $('rn-key-link');
+  let active, saved;
+  for (const [id, service] of Object.entries(RNAI.PROVIDERS)) {
+    provider.add(new Option(service.name, id));
   }
+
+  function report(text, error = false) {
+    result.hidden = !text;
+    result.classList.toggle('error', error);
+    result.textContent = text;
+    if (text) result.scrollIntoView?.({block: 'nearest'});
+  }
+
+  function busy(value) {
+    for (const control of $('ai').querySelectorAll('input,select,button')) control.disabled = value;
+  }
+
+  function draft() {
+    return {provider: provider.value, region: region.value, workspace: workspace.value,
+      baseUrl: url.value, model: model.value || manual.value, apiKey: key.value};
+  }
+
+  function matches(config, other) {
+    return other?.apiKey && config.provider === other.provider && config.baseUrl === other.baseUrl &&
+      config.model === other.model && config.apiKey === other.apiKey;
+  }
+
+  function refresh() {
+    report('');
+    manual.hidden = !!model.value;
+    test.textContent = '测试并启用';
+    const endpoint = $('rn-endpoint');
+    try {
+      const base = RNAI.resolveBaseUrl(draft());
+      endpoint.textContent = '分类时，笔记 ID、标题、作者名和标签名将发送至 ' + new URL(base).hostname;
+      if (provider.value === 'custom') endpoint.textContent += '。请求地址为 ' + base + '/chat/completions';
+      if (!draft().model.trim()) return;
+      const config = RNAI.normalizeConfig(draft());
+      if (matches(config, active)) test.textContent = '重新测试';
+      else if (matches(config, saved)) test.textContent = '启用已验证配置';
+    } catch (e) {
+      endpoint.textContent = e.message;
+    }
+  }
+
+  function render(config) {
+    saved = config;
+    provider.value = config.provider;
+    const service = RNAI.PROVIDERS[config.provider];
+    const name = RNAI.PROVIDERS[active.provider].name;
+    const summary = active.apiKey ? name + ' · ' + active.model : name + ' · 待配置';
+    $('modelName').textContent = summary;
+    $('rn-active-ai').textContent = active.apiKey ? '当前使用 ' + name : '尚未启用 AI 分类';
+    $('rn-active-model').textContent = active.apiKey ? active.model : '为 ' + name + ' 填写密钥，或选择其他服务商';
+    $('rn-qwen-options').hidden = config.provider !== 'qwen';
+    $('rn-custom-options').hidden = config.provider !== 'custom';
+    region.value = config.region || 'cn-beijing';
+    workspace.value = config.workspace || '';
+    url.value = config.provider === 'custom' ? config.baseUrl : '';
+    link.hidden = !service.link;
+    link.href = service.link || '';
+    model.replaceChildren(...service.models.map(id => new Option(id, id)), new Option('手动填写模型 ID', ''));
+    model.hidden = !service.models.length;
+    model.value = service.models.includes(config.model) ? config.model : '';
+    manual.value = model.value ? '' : config.model;
+    key.value = config.apiKey;
+    clear.hidden = !config.apiKey;
+    $('rn-key-note').textContent = config.provider === 'deepseek' ? 'DeepSeek 密钥保存在本机。' : '密钥仅在本次浏览器会话中保存，重启后需重新填写。';
+    refresh();
+  }
+
+  provider.addEventListener('change', async () => {
+    if (key.type === 'text') $('rn-ai-key-eye').click();
+    busy(true);
+    key.value = '';
+    try {
+      render(await RNAI.loadConfig(provider.value));
+    } catch {
+      render(active);
+      report('读取配置失败，请重试', true);
+    } finally { busy(false); }
+  });
+  for (const input of [region, workspace, url]) {
+    input.addEventListener(input === region ? 'change' : 'input', () => {
+      key.value = '';
+      refresh();
+    });
+  }
+  model.addEventListener('change', refresh);
+  manual.addEventListener('input', refresh);
+  key.addEventListener('input', refresh);
+
+  test.addEventListener('click', async () => {
+    busy(true);
+    try {
+      const config = RNAI.normalizeConfig(draft());
+      if (!config.apiKey) throw new Error('请填写 API 密钥');
+      if (config.provider !== 'deepseek') {
+        const granted = await chrome.permissions.request(RNAI.hostPermission(config));
+        if (!granted) throw new Error('未授权访问该服务地址');
+      }
+      if (!matches(config, saved) || matches(config, active)) {
+        report('正在用示例笔记测试分类…');
+        const response = await RNAI.testConnection(config);
+        if (!response.ok) throw new Error(response.error);
+      }
+      await RNAI.saveConfig(config);
+      active = config;
+      render(config);
+      report('已启用 ' + RNAI.PROVIDERS[config.provider].name + '，已有分类保持不变。');
+    } catch (e) {
+      report(e.message + '。当前配置未更改。', true);
+    } finally { busy(false); }
+  });
+
+  clear.addEventListener('click', async () => {
+    busy(true);
+    try {
+      await RNAI.clearKey(saved.provider);
+      if (active.provider === saved.provider) active.apiKey = '';
+      render({...saved, apiKey: ''});
+      report('已清除该平台密钥，已有分类保持不变。');
+    } catch { report('清除密钥失败，请重试', true); }
+    finally { busy(false); }
+  });
+  busy(true);
+  try {
+    active = await RNAI.loadConfig();
+    render(active);
+  } catch { report('读取配置失败，请重新打开侧边栏', true); return; }
+  busy(false);
 }
 
 async function boot() {

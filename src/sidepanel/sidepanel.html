@@ -36,7 +36,7 @@
         </div>
         <div class="rn-mode-actions">
           <button class="rn-btn rn-mini rn-mode-scan-btn" id="rn-scan" type="button" title="批量管理前需先读取页面数据：&#10;• 点击【读取】：插件自动向下滚动页面并读取更多笔记&#10;• 手动浏览：在小红书页面自主下滑浏览，笔记也会实时自动载入">读取</button>
-          <button class="rn-btn rn-mini rn-btn-ai" id="rn-btn-ai" type="button" title="使用 DeepSeek 智能分析笔记分类与时效/营销属性">
+          <button class="rn-btn rn-mini rn-btn-ai" id="rn-btn-ai" type="button" title="使用已启用的 AI 服务分类笔记">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"></path></svg>
             <span>AI 分类</span>
           </button>
@@ -150,21 +150,36 @@
         <div class="rn-settings-card tools">
         <button class="row" data-go="ai"><i class="icon ai"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 3 2.6 7.4L20 13l-7.4 2.6L10 23l-2.6-7.4L0 13l7.4-2.6L10 3Zm9-2v6m-3-3h6"/></svg></i><b>AI 分类</b><span class="sub" id="modelName">未配置</span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
         <div class="row"><i class="icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M20 4l-2 2M6 18l-2 2"/></svg></i><b>外观</b><div class="buttons" id="rn-appearance"><button value="auto" aria-pressed="true">跟随系统</button><button value="light">浅色</button><button value="dark">深色</button></div></div>
+        <label class="row" for="rn-reminders"><i class="icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg></i><b>收藏提醒</b><span class="sub">每周最多一次</span><input type="checkbox" id="rn-reminders" checked style="width:17px;height:17px;accent-color:#e65449"></label>
         <button class="row" data-go="tools"><i class="icon"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 12h11m4 0h3M3 18h3m4 0h11M8 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m-8 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg></i><b>数据与维护</b><span class="sub">缓存、诊断与清理</span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button>
         </div>
         <div class="rn-settings-card support"><button class="row" id="rn-btn-sponsor-settings"><i class="icon warm"><svg class="rn-cup-icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#rn-tea-cup"/></svg></i><span><b>请作者喝杯乌龙茶</b><small>谢谢你支持这个小工具</small></span><i class="arrow"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></i></button></div>
         </main>
         <main id="ai" hidden>
-        <div class="info"><i class="icon ai"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 3 2.6 7.4L20 13l-7.4 2.6L10 23l-2.6-7.4L0 13l7.4-2.6L10 3Zm9-2v6m-3-3h6"/></svg></i><div><b>DeepSeek</b><small>根据笔记标题和作者生成分类标签</small></div></div>
-        <h2>API 密钥<a class="purple" target="_blank" rel="noopener noreferrer" href="https://platform.deepseek.com/api_keys">获取密钥 <i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></i></a></h2>
-        <div class="key"><input id="rn-ai-key" type="password" autocomplete="off" placeholder="sk-…" aria-label="密钥"><button id="rn-ai-key-eye" aria-label="显示密钥"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Zm14 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg></i></button></div>
-        <p>密钥保存在本地。分类时会将笔记 ID、标题和作者名发送给 DeepSeek。</p>
-        <h2>分类模型</h2>
-        <div class="rn-settings-card">
-        <label class="model">DeepSeek Flash <span class="pill">推荐</span><input name="model" type="radio" value="deepseek-flash" checked></label>
-        <label class="model">DeepSeek V4 Pro<input name="model" type="radio" value="deepseek-v4-pro"></label>
+        <div class="info"><i class="icon ai"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 3 2.6 7.4L20 13l-7.4 2.6L10 23l-2.6-7.4L0 13l7.4-2.6L10 3Zm9-2v6m-3-3h6"/></svg></i><div><b id="rn-active-ai">AI 分类</b><small id="rn-active-model"></small></div></div>
+        <h2><label for="rn-provider">服务商</label></h2>
+        <select id="rn-provider" class="ai-field"></select>
+        <div id="rn-qwen-options" hidden>
+          <h2><label for="rn-region">服务地域</label></h2>
+          <select id="rn-region" class="ai-field"><option value="cn-beijing">华北 2（北京）</option><option value="ap-southeast-1">新加坡</option></select>
+          <h2><label for="rn-workspace">百炼业务空间 ID</label></h2>
+          <input id="rn-workspace" class="ai-field" placeholder="从百炼控制台复制" spellcheck="false">
+          <p>业务空间和 API 密钥需属于同一地域。</p>
         </div>
-        <button class="test" id="rn-ai-test"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3v6m8-6v6M5 9h14v3a7 7 0 0 1-14 0V9Zm7 10v3"/></svg></i>测试连接</button>
+        <div id="rn-custom-options" hidden>
+          <h2><label for="rn-base-url">接口地址（Base URL）</label></h2>
+          <input id="rn-base-url" class="ai-field" type="url" placeholder="https://api.example.com/v1" spellcheck="false" autocomplete="off">
+          <p>请仅使用可信接口。密钥和分类数据会直接发送给该服务。</p>
+        </div>
+        <h2>分类模型</h2>
+        <select id="rn-model" aria-label="分类模型" class="ai-field"></select>
+        <input id="rn-model-id" class="ai-field" aria-label="模型 ID" placeholder="输入完整模型 ID" spellcheck="false" hidden>
+        <h2>API 密钥<a id="rn-key-link" class="purple" target="_blank" rel="noopener noreferrer" href="https://platform.deepseek.com/api_keys">获取密钥 <i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></i></a></h2>
+        <div class="key"><input id="rn-ai-key" type="password" autocomplete="off" placeholder="sk-…" aria-label="密钥"><button id="rn-ai-key-eye" aria-label="显示密钥"><i><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Zm14 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg></i></button></div>
+        <div class="ai-storage"><p id="rn-key-note"></p><button id="rn-clear-key" hidden>清除密钥</button></div>
+        <p id="rn-endpoint"></p>
+        <p>测试只发送示例笔记，可能产生少量费用。测试成功后才会切换。</p>
+        <button class="test" id="rn-ai-test">测试并启用</button>
         <div class="pass" id="rn-test-result" role="status" hidden></div>
         </main>
         <main id="tools" hidden>

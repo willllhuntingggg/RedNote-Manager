@@ -8,7 +8,8 @@ const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8
 const version = pkg.version || '0.2.0';
 
 const distDir = path.join(rootDir, 'dist');
-const targetDir = path.join(distDir, 'rednote-manager');
+const dev = process.argv.includes('--dev');
+const targetDir = path.join(distDir, dev ? 'rednote-manager-dev' : 'rednote-manager');
 const zipFileName = `rednote-manager-v${version}.zip`;
 const zipFilePath = path.join(distDir, zipFileName);
 const cwsZipFileName = `rednote-manager-v${version}-cws.zip`;
@@ -20,10 +21,10 @@ console.log(`[Package] 开始构建 RedNote Manager v${version} 发布包...`);
 if (fs.existsSync(targetDir)) {
   fs.rmSync(targetDir, { recursive: true, force: true });
 }
-if (fs.existsSync(zipFilePath)) {
+if (!dev && fs.existsSync(zipFilePath)) {
   fs.rmSync(zipFilePath, { force: true });
 }
-if (fs.existsSync(cwsZipFilePath)) {
+if (!dev && fs.existsSync(cwsZipFilePath)) {
   fs.rmSync(cwsZipFilePath, { force: true });
 }
 fs.mkdirSync(targetDir, { recursive: true });
@@ -52,6 +53,17 @@ for (const item of filesToCopy) {
     copyRecursive(srcPath, path.join(targetDir, item));
     console.log(`[Package] 已复制核心目录: ${item}`);
   }
+}
+
+// 开发版只生成独立的本地目录，不修改发布目录或 ZIP。
+if (dev) {
+  const file = path.join(targetDir, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  manifest.version_name = manifest.version + '-dev';
+  manifest.name += ' [DEV]';
+  fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
+  console.log('[DEV] 请加载已解压的扩展程序：' + targetDir);
+  process.exit(0);
 }
 
 // 4. 写入极简安装说明

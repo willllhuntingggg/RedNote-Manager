@@ -22,6 +22,7 @@
     console.warn('[RedNote Manager] core/style 未加载，脚本退出');
     return;
   }
+  const localBuild = C.isDevBuild(chrome.runtime.getManifest?.());
   if (window.__RN_CONTENT_READY__) return;
   window.__RN_CONTENT_READY__ = true;
 
@@ -110,7 +111,7 @@
           clearTimeout(panelActivityTimer);
           panelPorts.add(port);
           port.onMessage?.addListener(msg => {
-            if (msg.type !== 'RN_PREVIEW_SHORTCUT_ENABLED') return;
+            if (!localBuild || msg.type !== 'RN_PREVIEW_SHORTCUT_ENABLED') return;
             if (msg.enabled) previewPorts.add(port);
             else previewPorts.delete(port);
           });
@@ -203,7 +204,8 @@
 
   async function loadStorage() {
     try {
-      const got = await chrome.storage.local.get(['rn:review_total', KEY_SETTINGS, KEY_PROCESSED, KEY_HISTORY, KEY_AI_TAGS, KEY_COUNTED, KEY_LIFETIME, KEY_UNLOCKED_MILESTONES]);
+      const got = await chrome.storage.local.get([...reminderKeys, 'rn:review_total', KEY_SETTINGS, KEY_PROCESSED, KEY_HISTORY, KEY_AI_TAGS, KEY_COUNTED, KEY_LIFETIME, KEY_UNLOCKED_MILESTONES]);
+      updateReminderPrefs(got);
       state.reviewTotal = got['rn:review_total'] || 0;
       state.settings = C.clampSettings(got[KEY_SETTINGS]);
       const p = got[KEY_PROCESSED] || {};
@@ -296,6 +298,7 @@
   }
 
   function markProcessed(mode, id) {
+    if (Date.now() - reminder.used > 60000) recordUse();
     if (isProcessed(mode, id)) return;
     state.processed[mode].push(id);
     if (state.processed[mode].length > PROCESSED_CAP) {
@@ -792,6 +795,7 @@
     tabTransitionStartTime = Date.now();
     currentScannedTabType = targetTab;
     tabSwitchGeneration++;
+    reminder.paused = null;
 
     // 【方案 1 核心】：单工作区物理独占！换仓时彻底重置所有模式的候选池与勾选集！
     // 【方案 A 核心】：换仓时彻底重置当前工作区！
@@ -2210,8 +2214,18 @@
       return { ok: false, count: 0, reason: emptyMsg };
     }
 
-    resetStackRound();
-    stackState.list = list;
+    recordUse();
+    const resumeId = opts?.resume && reminder.paused && stackState.list[stackState.index]?.id;
+    reminder.paused = null;
+    if (resumeId) {
+      const available = new Map(list.map(n => [n.id, n]));
+      stackState.list = stackState.list.map(n => available.get(n.id)).filter(Boolean);
+      stackState.index = Math.max(0, stackState.list.findIndex(n => n.id === resumeId));
+    } else {
+      resetStackRound();
+      stackState.list = list;
+      stackState.index = 0;
+    }
     farewell.remaining = 3;
     const hour = new Date().getHours();
     if (!nightShown && (hour >= 23 || hour < 5)) {
@@ -2220,12 +2234,10 @@
         if (!stackState.roundQuote && stackState.list.length && encounter('night')) nightShown = true;
       }, 4000);
     }
-    stackState.history = [];
+    stackState.reminderDeck = !!opts?.reminderDeck;
     stackState.open = true;
     stackState.working = false;
     stackState.sessionIds.clear();
-
-    stackState.index = 0;
 
     // 展开宿主容器至全视口，保证模态框与阴影遮罩可完整呈现并捕获交互
     if (state.els && state.els.host) {
@@ -2277,6 +2289,11 @@
     if (stackSuspended) {
       resumeStackView();
     }
+    if (stackState.open && state.settings.mode === 'uncollect' && !stackState.roundQuote &&
+        stackState.list.length && (stackState.roundSeen.size > 1 || stackState.roundRemoved.size) &&
+        getPageActualTabType() === 'collect' && onMyProfile()) {
+      reminder.paused = { at: Date.now(), generation: tabSwitchGeneration, path: location.pathname };
+    }
     const processed = stackState.sessionIds.size;
     stackState.open = false;
     stackState.working = false;
@@ -2307,6 +2324,7 @@
     const previousTag = stackState.filter.tag;
     const previousKeyword = stackState.filter.keyword;
     if (filterPatch) {
+      stackState.reminderDeck = false;
       if (typeof filterPatch.keyword === 'string') {
         stackState.filter.keyword = filterPatch.keyword.trim();
         state.settings.keyword = stackState.filter.keyword;
@@ -2772,7 +2790,7 @@
     }, 320);
   }
 
-  const localBuild = !chrome.runtime.getManifest?.().update_url;
+
   let farewellTimer;
   function previewSequence(effect = 'all') {
     clearTimeout(farewellTimer);
@@ -2821,13 +2839,28 @@
     picker.focus();
   }
 
+  const reminderScenes = ['reminder-first', 'reminder-return', 'reminder-ten', 'reminder-resume'];
   function previewOolo(scene) {
     if (!localBuild) return { ok: false, reason: '仅本地开发版支持' };
     if (scene == null) return { ok: true, scenes: [
       ...C.REVIEW_MILESTONES.map(m => 'review-' + m.count),
       ...C.MILESTONES.map(m => 'clean-' + m.count),
-      ...Object.keys(encounters), ...farewellEffects
+      ...Object.keys(encounters), ...farewellEffects, ...reminderScenes
     ] };
+    if (reminderScenes.includes(scene)) {
+      if (feedPage()) {
+        if (!myProfilePath()) return { ok: false, reason: '请先登录小红书' };
+        if (scene === 'reminder-ten' || scene === 'reminder-resume') return { ok: false, reason: '请在自己的收藏页预览叠卡' };
+      } else if (!state.mounted || !onMyProfile() || isModalOverlayRoute()) {
+        return { ok: false, reason: '请打开首页、搜索结果或自己的个人主页' };
+      }
+      if (stackState.open || state.running || currentStory) return { ok: false, reason: '请先关闭叠卡或弹窗并等待操作结束' };
+      hideReminder();
+      if (!showReminder(scene.slice('reminder-'.length), true)) {
+        return { ok: false, reason: '收藏提醒未能显示，请刷新当前小红书页面后重试' };
+      }
+      return { ok: true };
+    }
     const story = C.REVIEW_MILESTONES.find(m => scene === 'review-' + m.count) ||
       C.MILESTONES.find(m => scene === 'clean-' + m.count);
     if (story) {
@@ -3437,6 +3470,7 @@
     if (state.running || state.scanning) return;
     if (!state.mounted) mount();
     const M = C.MODES[state.settings.mode];
+    recordUse();
     const prevCount = state.candidates ? state.candidates.length : 0;
     state.batchResult = null;
     state.running = true;
@@ -3740,6 +3774,7 @@
     if (!window.confirm('清空「已处理」记录和撤销历史？这不会影响账号，只是让这些笔记重新进入候选。')) return;
     state.processed = { uncollect: [], unlike: [] };
     state.batchResult = null;
+    reminder.paused = null;
     state.history = [];
     state.modeCache = { uncollect: [], unlike: [] };
     state.modeSelected = { uncollect: new Map(), unlike: new Map() };
@@ -4229,6 +4264,8 @@
   }
 
   function unmount() {
+    hideReminder();
+    reminder.paused = null;
     clearTimeout(dwellTimer);
     clearTimeout(nightTimer);
     reviewEpoch++;
@@ -4277,6 +4314,7 @@
       running: state.running,
       scanning: !!state.scanning,
       stackOpen: !!stackState.open,
+      reminderDeck: stackState.open && !!stackState.reminderDeck,
       mode: mode,
       modeLabel: M ? M.label : '',
       candidates: state.candidates.map(formatNote),
@@ -4560,6 +4598,7 @@
       return;
     }
     if (msg.type === 'RN_REFRESH_CACHE') {
+      reminder.paused = null;
       abortActiveScan('刷新独立缓存');
       state.modeCache = { uncollect: [], unlike: [] };
       state.modeSelected = { uncollect: new Map(), unlike: new Map() };
@@ -4709,13 +4748,28 @@
       sendResponse({ ok: ok, state: fullPublicState() });
       return;
     }
+    if (!localBuild) return;
     if (msg.type === 'RN_PREVIEW_FAREWELL') {
       sendResponse(previewSequence(msg.effect));
       return;
     }
     if (msg.type === 'RN_PREVIEW_OOLO') {
-      sendResponse(previewOolo(msg.scene));
-      return;
+      const result = previewOolo(msg.scene);
+      if (!result.ok || !reminderScenes.includes(msg.scene)) {
+        sendResponse(result);
+        return;
+      }
+      // 等布局完成，验证按钮确实能在视口内点到，再让侧栏推进场景。
+      const bubble = reminder.node;
+      setTimeout(() => {
+        const button = bubble.querySelector('button');
+        const box = button.getBoundingClientRect();
+        const hit = bubble.isConnected && box.width > 0 && box.height > 0 &&
+          bubble.getRootNode().elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        if (hit === button) sendResponse(result);
+        else sendResponse({ ok: false, reason: '网页未显示收藏提醒，请刷新小红书页面后再试' });
+      }, 400);
+      return true;
     }
     if (msg.type === 'RN_PREVIEW_MILESTONE') {
       if (!PROFILE_RE.test(location.pathname)) {
@@ -4795,6 +4849,280 @@
     }
   }
 
+  /* 收藏提醒只使用页面已渲染的数据，关闭叠卡后沿用内存中的原队列。 */
+  const DAY = 86400000;
+  const reminder = { since: 0, used: 0, shown: 0, enabled: true, paused: null, node: null };
+  const reminderKeys = ['rn:installedAt', 'rn:lastUse', 'rn:lastReminder', 'rn:reminders', 'rn:savedTotal'];
+
+  function updateReminderPrefs(values) {
+    if ('rn:savedTotal' in values) reminder.snapshot = values['rn:savedTotal'];
+    if ('rn:installedAt' in values) reminder.since = values['rn:installedAt'];
+    if ('rn:lastUse' in values) {
+      reminder.used = values['rn:lastUse'] || 0;
+      if (reminder.used > reminder.paused?.at) reminder.paused = null;
+      if (reminder.node) hideReminder();
+    }
+    if ('rn:lastReminder' in values) reminder.shown = values['rn:lastReminder'] || 0;
+    if ('rn:reminders' in values) reminder.enabled = values['rn:reminders'] !== false;
+    if (!reminder.enabled && !reminder.preview) hideReminder();
+  }
+
+  function recordUse() {
+    hideReminder();
+    reminder.used = Date.now();
+    quietly(chrome.storage.local.set({ 'rn:lastUse': reminder.used }));
+  }
+
+  // 页面路由和个人资料都可能指向其他人，必须和导航栏中的「我」一致。
+  function myProfilePath() {
+    const link = Array.from(document.querySelectorAll('a[href*="/user/profile/"]')).find(a =>
+      (a.innerText || a.textContent).trim() === '我' && a.origin === location.origin &&
+      /^\/user\/profile\/[0-9a-f]{24}\/?$/i.test(a.pathname) &&
+      !a.closest('#userPageContainer, .note-item, .note-detail-mask'));
+    return link?.pathname.replace(/\/$/, '') || '';
+  }
+
+  function onMyProfile() {
+    return PROFILE_RE.test(location.pathname) && location.pathname.replace(/\/$/, '') === myProfilePath();
+  }
+
+  function feedPage() {
+    if (/^\/(?:explore\/?)?$/.test(location.pathname)) return 'home';
+    return /^\/search_result\/?$/.test(location.pathname) ? 'search' : '';
+  }
+
+  function readingOrTyping() {
+    return document.activeElement?.matches('input, textarea, [contenteditable="true"]') ||
+      document.querySelector('.note-detail-mask, [role="dialog"][aria-modal="true"]') ||
+      Array.from(document.querySelectorAll('video')).some(video => !video.paused && !video.ended);
+  }
+
+  // 只缓存最近一个账号的数字。离开个人主页后用「上次」标明数据时效。
+  function rememberTotal() {
+    if (!reminder.enabled || !state.mounted || !PROFILE_RE.test(location.pathname) ||
+        state.running || document.hidden || !onMyProfile()) return;
+    const total = savedTotal();
+    if (total == null) return;
+    const owner = location.origin + myProfilePath();
+    const old = reminder.snapshot;
+    if (old?.owner === owner && old.total === total && Date.now() - old.at < 300000) return;
+    reminder.snapshot = { owner, total, at: Date.now() };
+    quietly(chrome.storage.local.set({ 'rn:savedTotal': reminder.snapshot }));
+  }
+
+  function recentTotal() {
+    const cached = reminder.snapshot;
+    if (!cached || cached.owner !== location.origin + myProfilePath() ||
+        Date.now() < cached.at || Date.now() - cached.at >= DAY) return null;
+    return cached.total;
+  }
+
+  // 首页和搜索页不挂载勾选框、叠卡或个人主页事件。
+  function feedReminderHost() {
+    const host = document.createElement('div');
+    host.id = 'rn-feed-reminder';
+    host.style.cssText = 'position:fixed;inset:0;width:0;height:0;z-index:2147483600;pointer-events:none';
+    host.dataset.theme = resolveEffectiveTheme(state.settings.appearance);
+    const root = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = globalThis.RNReminderStyle;
+    root.appendChild(style);
+    reminder.feedHost = host;
+    return { host, root };
+  }
+
+  async function goToCollections(owner) {
+    // 打开侧栏必须保留按钮点击产生的用户手势。导航后只允许同一标签页消费一次。
+    quietly(chrome.runtime.sendMessage({ type: 'RN_OPEN_SIDE_PANEL' }));
+    const request = await chrome.runtime.sendMessage({ type: 'RN_REQUEST_COLLECTION_READ', owner });
+    if (request?.ok && feedPage() && owner === myProfilePath() && location.pathname === reminder.path) {
+      location.assign(owner + '?tab=fav&subTab=note');
+    }
+  }
+
+  async function continueCollectionRead() {
+    if (!onCollectionRoute()) return;
+    const result = await chrome.runtime.sendMessage({ type: 'RN_TAKE_COLLECTION_READ' });
+    if (!result?.owner) return;
+    const valid = () => onCollectionRoute() && location.pathname === result.owner && !state.running && !stackState.open;
+    for (let i = 0; i < 40 && valid(); i++) {
+      if (onMyProfile() && detectTabFromText(activeTabEl()?.textContent) === 'collect') {
+        syncModeWithActiveTab();
+        syncActiveModePointers();
+        if (state.settings.mode === 'uncollect') await scanOnly();
+        return;
+      }
+      await sleep(250);
+    }
+    if (valid()) showToast('收藏页尚未就绪，请在侧栏点击读取', 3000);
+  }
+
+  function onCollectionRoute() {
+    return PROFILE_RE.test(location.pathname) && new URLSearchParams(location.search).get('tab') === 'fav';
+  }
+
+  function savedTotal() {
+    for (const group of document.querySelectorAll('#userPageContainer .sub-tab-list')) {
+      if (!/专辑/.test(group.textContent)) continue;
+      for (const tab of group.querySelectorAll('.reds-tab-item')) {
+        const match = tab.textContent.trim().match(/^笔记\s*[・·]\s*([\d,]+)$/);
+        if (match) return Number(match[1].replace(/,/g, ''));
+      }
+    }
+    return null;
+  }
+
+  function availableNotes() {
+    const done = new Set(state.processed.uncollect);
+    return state.candidates.filter(n => n.id && !done.has(n.id) && !isOwnNote(n));
+  }
+
+  function reminderKind() {
+    const now = Date.now();
+    if (!reminder.enabled || !reminder.since || document.hidden || (!state.mounted && !feedPage()) ||
+        state.sidepanelConnected || state.running || state.scanning || state.selected.size ||
+        stackState.open || activeModalPreview || stackSuspended || currentStory ||
+        isModalOverlayRoute() || now - reminder.shown < 7 * DAY) return '';
+    const paused = reminder.paused;
+    const resume = paused && paused.generation === tabSwitchGeneration && paused.path === location.pathname;
+    const idle = now - (reminder.used || reminder.since);
+    const due = idle >= (reminder.used ? 14 : 3) * DAY;
+    if (!due && (!resume || now - paused.at < 30 * 60000)) return '';
+    if (readingOrTyping()) return '';
+    if (feedPage()) {
+      if (!due || !myProfilePath() || recentTotal() === 0) return '';
+      return reminder.used ? 'return' : 'first';
+    }
+    if (!onMyProfile()) return '';
+    const tab = getPageActualTabType();
+    if (tab !== 'notes' && tab !== 'collect') return '';
+    if (tab === 'collect') {
+      if (tabTransitionLock || state.settings.mode !== 'uncollect') return '';
+      const notes = availableNotes();
+      if (resume && notes.some(n => n.id === stackState.list[stackState.index]?.id)) return 'resume';
+      if (due && notes.length >= 10) return 'ten';
+      if (state.candidates.length) return '';
+    }
+    if (!due || savedTotal() === 0) return '';
+    return reminder.used ? 'return' : 'first';
+  }
+
+  function hideReminder() {
+    clearTimeout(reminder.timer);
+    clearTimeout(reminder.expiry);
+    reminder.timer = null;
+    if (!reminder.node) return;
+    globalThis.RNOolo?.show(reminder.node.querySelector('.art'), null);
+    reminder.node.remove();
+    reminder.feedHost?.remove();
+    reminder.feedHost = null;
+    reminder.node = null;
+    reminder.preview = false;
+  }
+
+  async function acceptReminder(kind) {
+    if (!reminder.node) return;
+    hideReminder();
+    if (state.running || stackState.open || isModalOverlayRoute() || location.pathname !== reminder.path ||
+        !reminder.owner || reminder.owner !== myProfilePath()) return;
+    if (feedPage()) return goToCollections(reminder.owner);
+    if (!onMyProfile() || getPageActualTabType() !== reminder.tab) return;
+    if (kind === 'ten' || kind === 'resume') {
+      if (getPageActualTabType() !== 'collect' || state.settings.mode !== 'uncollect') {
+        return showToast('请先切换到「收藏」并读取笔记', 3000);
+      }
+      const notes = availableNotes();
+      if (kind === 'resume' && (!reminder.paused || !notes.some(n => n.id === stackState.list[stackState.index]?.id))) {
+        return showToast('暂无可继续的进度，请先在叠卡中翻几篇再退出', 3000);
+      }
+      const ids = kind === 'resume' ? stackState.list.map(n => n.id) :
+        shuffleList(notes).slice(0, 10).map(n => n.id);
+      if (kind === 'ten' && ids.length < 10) return showToast('可回顾的收藏不足 10 篇，请重新读取');
+      openStackView({ ids, tag: 'all', keyword: '', reminderDeck: true, resume: kind === 'resume' });
+      return;
+    }
+    quietly(chrome.runtime.sendMessage({ type: 'RN_OPEN_SIDE_PANEL' }));
+    const path = location.pathname;
+    const ready = await ensureTab('收藏');
+    if (location.pathname !== path || !onMyProfile() || state.running) return;
+    if (!ready || getPageActualTabType() !== 'collect') return showToast('请切换到「收藏」后点击读取');
+    syncModeWithActiveTab();
+    syncActiveModePointers();
+    if (state.settings.mode === 'uncollect') await scanOnly();
+  }
+
+  function showReminder(kind, preview = false) {
+    const page = feedPage();
+    const total = page ? recentTotal() : savedTotal();
+    const [message, action] = {
+      first: [total >= 500 ? '已经收藏了 ' + total + ' 篇笔记，要一起整理吗？' : '你的收藏夹里，藏着多少被遗忘的宝藏？', '去读取收藏'],
+      return: ['好久不见，要一起看看最近的收藏吗？', '重新读取收藏'],
+      ten: ['攒了好多宝藏，今天翻 10 篇？', '随机翻 10 篇'],
+      resume: ['上次还没翻完呢，要继续吗？', '继续回顾'],
+    }[kind];
+    const node = document.createElement('aside');
+    node.id = 'rn-reminder';
+    node.setAttribute('aria-label', 'RedNote Manager 收藏提醒');
+    node.innerHTML = '<div class="art"></div><div><strong><i class="rn-brand-icon" aria-hidden="true"></i>RedNote Manager</strong><p aria-live="polite"></p>' +
+      '<button type="button"></button><button type="button">下次再说</button>' +
+      '<button type="button" class="rn-dismiss" aria-label="关闭提醒">×</button></div>';
+    node.querySelector('.rn-dismiss').onclick = hideReminder;
+    node.querySelector('p').textContent = page && total >= 500
+      ? '上次看到你收藏了 ' + total + ' 篇笔记，要一起整理吗？' : message;
+    const [go, later] = node.querySelectorAll('button');
+    go.textContent = page ? '去看看' : action;
+    go.onclick = () => {
+      if (reminder.node !== node) return;
+      acceptReminder(kind).catch(() => showToast('无法启动，请刷新个人主页后重试', 3000));
+    };
+    later.onclick = hideReminder;
+    node.onkeydown = e => { if (e.key === 'Escape') hideReminder(); };
+    const expire = () => { reminder.expiry = setTimeout(hideReminder, 15000); };
+    node.onmouseenter = node.onfocusin = () => clearTimeout(reminder.expiry);
+    node.onmouseleave = node.onfocusout = e => {
+      clearTimeout(reminder.expiry);
+      if (e.type === 'focusout' ? !node.matches(':hover') && !node.contains(e.relatedTarget) :
+          !node.matches(':focus-within')) expire();
+    };
+    reminder.node = node;
+    reminder.preview = preview;
+    reminder.path = location.pathname;
+    reminder.owner = myProfilePath();
+    reminder.tab = page || getPageActualTabType();
+    // SPA 重绘或切换扩展版本后，原来的 ShadowRoot 仍可写入，但可能已经离开文档。
+    const { host, root } = page ? feedReminderHost() : state.els;
+    if (!host.isConnected) (document.body || document.documentElement).appendChild(host);
+    root.appendChild(node);
+    globalThis.RNOolo?.show(node.querySelector('.art'), 'idle', 76);
+    if (!node.isConnected || (node.checkVisibility && !node.checkVisibility({ checkVisibilityCSS: true }))) {
+      hideReminder();
+      return false;
+    }
+    if (!preview) {
+      reminder.shown = Date.now();
+      quietly(chrome.storage.local.set({ 'rn:lastReminder': reminder.shown }));
+    }
+    expire();
+    return true;
+  }
+
+  function checkReminder() {
+    if (reminder.node) {
+      if (state.running || (!reminder.preview && (state.sidepanelConnected || state.selected.size)) || stackState.open ||
+          document.hidden || isModalOverlayRoute() || location.pathname !== reminder.path ||
+          (feedPage() || getPageActualTabType()) !== reminder.tab || reminder.owner !== myProfilePath() ||
+          (!reminder.preview && readingOrTyping())) hideReminder();
+      return;
+    }
+    if (reminder.timer || !reminderKind()) return;
+    const route = location.href;
+    reminder.timer = setTimeout(() => {
+      reminder.timer = null;
+      const kind = reminderKind();
+      if (kind && location.href === route) showReminder(kind);
+    }, feedPage() === 'search' ? 9000 : 3500);
+  }
+
   function tick() {
     try {
       const savedOrigin = sessionStorage.getItem('rn_preview_origin');
@@ -4824,6 +5152,8 @@
     } else if (!onProfile && !stackSuspended && !activeModalPreview && !isModalOverlay && state.mounted) {
       unmount();
     }
+    if (onProfile) rememberTotal();
+    checkReminder();
     if ((onProfile || (state.mounted && (stackSuspended || activeModalPreview || isModalOverlay))) && state.mounted) {
       if (!stackSuspended && !activeModalPreview && !isModalOverlay) {
         onUrlChange();
@@ -4864,6 +5194,11 @@
 
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
       chrome.storage.onChanged.addListener(function (changes, area) {
+        if (area === 'local') {
+          for (const key of reminderKeys) {
+            if (changes[key]) updateReminderPrefs({ [key]: changes[key].newValue });
+          }
+        }
         if (area === 'local' && changes[KEY_AI_TAGS]) {
           state.aiTags = changes[KEY_AI_TAGS].newValue || {};
           if (stackState.open) renderStackCard();
@@ -4892,6 +5227,7 @@
       }
     }
     tick();
+    quietly(continueCollectionRead());
     syncDomCardsToCandidates();
     broadcastState();
     // SPA 路由跳转不会触发 load，用轮询兜住

@@ -7,7 +7,9 @@ const test = require('node:test');
 const { JSDOM } = require('jsdom');
 const manifest = require('../../manifest.json');
 
-async function openStack(t, mode, count = 2) {
+const devManifest = { ...manifest, version_name: manifest.version + '-dev' };
+
+async function openStack(t, mode, count = 2, build = devManifest) {
   const messages = [];
   const { window } = new JSDOM('', {
     url: 'https://www.xiaohongshu.com/user/profile/' + 'f'.repeat(24),
@@ -21,6 +23,7 @@ async function openStack(t, mode, count = 2) {
   window.chrome = {
     storage: { local: { get: async () => ({}), set: async () => {} } },
     runtime: {
+      getManifest: () => build,
       onMessage: { addListener: (fn) => { onMessage = fn; } },
       sendMessage: async (msg) => { messages.push(msg); },
       getURL: (file) => 'chrome-extension://test/' + file,
@@ -82,13 +85,13 @@ for (const mode of ['uncollect', 'unlike']) {
   });
 }
 
-async function openPanel(t, tags = {}, tabs = {}) {
+async function openPanel(t, tags = {}, tabs = {}, build = devManifest) {
   const read = (file) => fs.readFileSync(path.resolve(__dirname, '../../src', file), 'utf8');
   const { window: panel } = new JSDOM(read('sidepanel/sidepanel.html'), { runScripts: 'outside-only' });
   t.after(() => panel.close());
   let receive, activate;
   panel.chrome = {
-    runtime: { onMessage: { addListener: (fn) => { receive = fn; } } },
+    runtime: { getManifest: () => build, onMessage: { addListener: (fn) => { receive = fn; } } },
     tabs: {
       query: async () => [],
       onActivated: { addListener(fn) { activate = fn; } },
@@ -829,4 +832,20 @@ test('仅浏览也能触发回顾节点，下一轮重复浏览不触发', async
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(state.lifetimeCleaned, 0);
   assert.equal(writes(), 0);
+});
+
+test('普通解压版和商店版保留提醒设置，隐藏所有开发预览入口', async t => {
+  for (const build of [manifest, { ...devManifest, update_url: 'https://example.com/update' }]) {
+    const { panel } = await openPanel(t, {}, {}, build);
+    const { window, state } = await openStack(t, 'uncollect', 2, build);
+    assert.ok(panel.document.getElementById('rn-reminders'));
+    assert.doesNotMatch(panel.document.body.textContent, /预览收藏提醒/);
+    for (const name of ['previewMilestone', 'previewFarewell', 'previewOolo']) {
+      assert.equal(panel[name], undefined);
+      assert.equal(window[name], undefined);
+    }
+    assert.doesNotMatch(state.els.root.getElementById('rn-stack-counter').title, /预览离场动画/);
+  }
+  const { panel } = await openPanel(t);
+  assert.match(panel.document.body.textContent, /预览收藏提醒/);
 });
